@@ -40,24 +40,29 @@ if (-not (Test-Path -LiteralPath $distIndex)) {
 $distSize = (Get-Item -LiteralPath $distIndex).Length
 Write-Output ("  OK   dist\index.js  {0:N0} 字节" -f $distSize)
 
-# 引擎目录：优先用本目录的，其次从 -EngineFrom\sff-dd-decky 复制
+# 引擎目录：每次打包都从源强制刷新（实机教训：只在缺失时复制的话，
+# 源仓库新增的模块永远进不了 zip——register.py 缺失事故的根因）
 $engineDst = Join-Path $src 'sff_dd'
-if (-not (Test-Path -LiteralPath $engineDst)) {
-    if ([string]::IsNullOrEmpty($EngineFrom)) {
-        # $parent 就是工作区根（d:\code\decksteamtools），sff-droiddeck 在其下
-        $EngineFrom = Join-Path $parent 'sff-droiddeck'
-    }
-    $engineSrc = Join-Path $EngineFrom 'sff_dd'
-    if (Test-Path -LiteralPath $engineSrc) {
-        Write-Output ("  复制引擎 {0} -> {1}" -f $engineSrc, $engineDst)
-        Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
-    } else {
-        Write-Output ''
-        Write-Output ("ERROR: 缺少下载引擎目录 {0}" -f $engineDst)
-        Write-Output ("  也未在 {0} 找到 sff_dd" -f $EngineFrom)
-        Write-Output '请用 -EngineFrom 指定 sff-droiddeck 项目路径后重试'
-        exit 1
-    }
+if ([string]::IsNullOrEmpty($EngineFrom)) {
+    # $parent 就是工作区根（d:\code\decksteamtools），sff-droiddeck 在其下
+    $EngineFrom = Join-Path $parent 'sff-droiddeck'
+}
+$engineSrc = Join-Path $EngineFrom 'sff_dd'
+if (-not (Test-Path -LiteralPath $engineSrc)) {
+    Write-Output ''
+    Write-Output ("ERROR: 源引擎目录不存在 {0}" -f $engineSrc)
+    Write-Output '请用 -EngineFrom 指定 sff-droiddeck 项目路径后重试'
+    exit 1
+}
+Write-Output ("  强制刷新引擎 {0} -> {1}" -f $engineSrc, $engineDst)
+if (Test-Path -LiteralPath $engineDst) {
+    Remove-Item -LiteralPath $engineDst -Recurse -Force
+}
+Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
+# 确认新引擎的关键模块在（升级完整性哨兵）
+if (-not (Test-Path -LiteralPath (Join-Path $engineDst 'register.py'))) {
+    Write-Output 'ERROR: 源引擎缺 register.py（sff-droiddeck 需要先提交该模块）'
+    exit 1
 }
 $engineFiles = (Get-ChildItem -LiteralPath $engineDst -Filter '*.py' -File).Count
 if ($engineFiles -lt 10) {

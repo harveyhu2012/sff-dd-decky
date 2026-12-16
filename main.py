@@ -33,10 +33,17 @@ import job_manager
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
 appinfo = cdn = chunk_dl = deep_clean = installer = register = None
+_ENGINE_EXPECTED = ("register",)  # 新版引擎必须含的模块（升级完整性检查）
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 _ENGINE_ERROR = "引擎目录不存在（插件打包不完整）"
-if os.path.isdir(_ENGINE_DIR) and _ENGINE_DIR not in sys.path:
+# 升级完整性预检：Decky 从 ZIP 安装是「合并」不是「替换」——
+# 旧引擎目录会残留（缺新增模块），先检查必需文件是否存在
+for _mod in _ENGINE_EXPECTED:
+    if not os.path.isfile(os.path.join(_ENGINE_DIR, _mod + ".py")):
+        _ENGINE_ERROR = ("引擎目录不完整（缺 {}。py）——"
+                         "请在设备上删除 sff-dd-decky/sff_dd 目录后重新安装").format(_mod)
+if os.path.isdir(_ENGINE_DIR) and not _ENGINE_ERROR and _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
     try:
         from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
