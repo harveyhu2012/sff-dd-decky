@@ -66,6 +66,34 @@ MAX_DLC_APPINFO_REQUESTS = 48
 # SFF: 下载工作目录（DroidDeck 上建议放 SD 卡；默认插件 runtime 目录）
 WORK_DIR_ENV = "SFF_DD_WORK_DIR"
 
+
+# SFF: 路径来源单一化（对齐 slssteam-decky 黄金基线）。
+# 关键教训：Decky 沙箱会改写/清空 HOME 环境变量，os.environ.get("HOME")
+# 不可靠；os.path.expanduser("~") 读 passwd 的 home 目录，与 Decky
+# Loader 实际以哪个用户启动强绑定，是确定性来源。
+# 黄金基线（slssteam-decky/main.py:14-16）：
+#   HOME = os.path.expanduser("~")
+#   STEAM_ROOT = os.path.join(HOME, ".local/share/Steam")
+HOME = os.path.expanduser("~")
+STEAM_ROOT = os.path.join(HOME, ".local/share/Steam")
+SLS_DIR = os.path.join(HOME, ".config/SLSsteam")
+
+# 显式覆盖口（用户/调试用；默认空，不参与日常逻辑）
+STEAM_ROOT_ENV = os.environ.get("SFF_DD_STEAM_ROOT", "").strip()
+SLS_DIR_ENV = os.environ.get("SLSSTEAM_CONFIG_DIR", "").strip()
+
+
+def detect_steam_root():
+    if STEAM_ROOT_ENV:
+        return STEAM_ROOT_ENV
+    return STEAM_ROOT if os.path.isdir(STEAM_ROOT) else None
+
+
+def detect_sls_dir():
+    if SLS_DIR_ENV:
+        return SLS_DIR_ENV
+    return SLS_DIR
+
 # SFF: 并发下载线程数——容器内 IO 与 CPU 有限，8 是 GUI/CLI 实测稳妥值
 DOWNLOAD_WORKERS = 8
 
@@ -316,8 +344,8 @@ def _list_installed():
     if sff_library is None:
         return {"ok": False, "message": "下载引擎未随插件分发"}
     try:
-        steam_root = installer.detect_steam_root() if installer else None
-        sls_dir = installer.detect_sls_dir() if installer else None
+        steam_root = detect_steam_root()
+        sls_dir = detect_sls_dir()
         items = sff_library.list_installed(steam_root, sls_dir)
         return {"ok": True, "items": items}
     except Exception as exc:
@@ -354,18 +382,10 @@ class Plugin:
         if engine_ok and installer and not self._env_cache.get("probing"):
             self._env_cache["probing"] = True
             try:
-                steam_root = await asyncio.to_thread(
-                    installer.detect_steam_root)
-                self._env_cache["steamRoot"] = str(steam_root or "")
+                self._env_cache["steamRoot"] = detect_steam_root() or ""
+                self._env_cache["slsDir"] = detect_sls_dir()
             except Exception:
-                decky.logger.exception("detect_steam_root failed")
-                self._env_cache["steamRoot"] = ""
-            try:
-                sls_dir = await asyncio.to_thread(installer.detect_sls_dir)
-                self._env_cache["slsDir"] = str(sls_dir or "")
-            except Exception:
-                decky.logger.exception("detect_sls_dir failed")
-                self._env_cache["slsDir"] = ""
+                decky.logger.exception("detect paths failed")
             finally:
                 self._env_cache["probing"] = False
             env["steamRoot"] = self._env_cache["steamRoot"]
@@ -499,10 +519,15 @@ class Plugin:
         """全库扫描（含 Steam 自装 / 仅快速卸载的游戏），标注授权状态。"""
         try:
             def _scan():
-                steam_root = installer.detect_steam_root() if installer else None
-                sls_dir = installer.detect_sls_dir() if installer else None
-                return {"ok": True,
-                        "items": sff_library.list_all_installed(steam_root, sls_dir)}
+                steam_root = detect_steam_root()
+                sls_dir = detect_sls_dir()
+                decky.logger.info(
+                    "list_all_games: steam_root=%s sls_dir=%s",
+                    steam_root, sls_dir)
+                items = sff_library.list_all_installed(steam_root, sls_dir)
+                decky.logger.info("list_all_games: %d 个游戏", len(items))
+                return {"ok": True, "items": items,
+                        "steamRoot": str(steam_root or "")}
             result = await asyncio.to_thread(_scan)
             return _json_safe(result)
         except Exception as exc:

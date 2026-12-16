@@ -1,19 +1,16 @@
 import { DialogButton, ConfirmModal, Menu, MenuItem, showModal, showContextMenu } from "@decky/ui";
 import { FaFolderOpen } from "react-icons/fa";
-import { useState } from "react";
 import {
   listAllGames, registerGame, startUninstall, unregisterGame, pinManifests,
 } from "../../backend";
 import type { AllGameItem } from "../../backend";
 import { formatBytes, usePollingAny } from "../../lib/store";
-import { ActionButton, Chip, Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
+import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
 
-// SFF: 已装页——全库扫描（含 Steam 自装 / 仅快速卸载的），授权状态标注，
-// A 键菜单按状态提供：登记（无授权）/ 卸载、彻底清理、固定/解除版本固定。
+// SFF: 已装页——全库扫描单列表（不做分页筛选，状态用标签内联说明）。
+// 无授权的游戏排在后面。A 键菜单按状态提供操作；
 // 危险操作走 ConfirmModal（默认焦点取消）。
-
-type Filter = "all" | "authorized" | "unauthorized";
 
 function confirm(game: AllGameItem, deep: boolean) {
   showModal(
@@ -114,7 +111,6 @@ function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) 
             label={game.authorized ? "已授权" : "无授权"} />
           <ToneTag tone={game.files_present ? "files_ok" : "files_missing"}
             label={game.files_present ? "文件完好" : "文件缺失"} />
-          <Tag>{game.library_index !== null ? "库 " + game.library_index : ""}</Tag>
           {game.size_on_disk > 0 ? <Tag>{formatBytes(game.size_on_disk)}</Tag> : null}
         </Row>
         <Muted style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -127,43 +123,32 @@ function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) 
 }
 
 export function LibraryPage() {
-  const [data, refresh, loading, rpcError] = usePollingAny<{ items?: AllGameItem[] }>(
+  const [data, refresh, loading, rpcError] = usePollingAny<{ items?: AllGameItem[]; steamRoot?: string }>(
     () => listAllGames(), 15000);
-  const [filter, setFilter] = useState<Filter>("all");
-  const games = data?.items ?? [];
-  const shown = games.filter((g) => {
-    if (filter === "authorized") return g.authorized;
-    if (filter === "unauthorized") return !g.authorized;
-    return true;
-  });
-  const authCount = games.filter((g) => g.authorized).length;
-  const unauthCount = games.length - authCount;
+  const games = (data?.items ?? [])
+    .slice()
+    .sort((a, b) => Number(a.authorized) - Number(b.authorized)); // 无授权排后
 
   return (
     <div style={{ padding: "4px 20px" }}>
       <UiStyles />
       <SectionTitle aside={games.length ? <Muted>{games.length} 个游戏</Muted> : undefined}>
-        已装游戏（全库）
+        已装游戏
       </SectionTitle>
-      <Row style={{ gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
-        <Chip label="全部" count={games.length} selected={filter === "all"} onClick={() => setFilter("all")} />
-        <Chip label="已授权" count={authCount} selected={filter === "authorized"} onClick={() => setFilter("authorized")} />
-        <Chip label="无授权" count={unauthCount} selected={filter === "unauthorized"} onClick={() => setFilter("unauthorized")} />
-        <ActionButton onClick={refresh}>刷新</ActionButton>
-      </Row>
       {loading && games.length === 0 ? (
         <EmptyState title="正在扫描库…" />
       ) : rpcError && games.length === 0 ? (
         <EmptyState icon={<FaFolderOpen />} title="后端通信失败" body={rpcError} />
-      ) : shown.length === 0 ? (
+      ) : games.length === 0 ? (
         <EmptyState
           icon={<FaFolderOpen />}
-          title={filter === "all" ? "库里没有游戏" : "该筛选下没有游戏"}
-          body="扫描所有 Steam 库的 appmanifest_*.acf。无授权的游戏（Steam 自装或已快速卸载）可通过 A 菜单「登记」纳入管理。"
+          title="库里没有游戏"
+          body={"扫描所有 Steam 库的 appmanifest_*.acf。" +
+            (data?.steamRoot ? "Steam 根目录：" + data.steamRoot : "")}
         />
       ) : (
         <Column style={{ gap: 6 }}>
-          {shown.map((game) => (
+          {games.map((game) => (
             <GameRow key={game.appid} game={game} refresh={refresh} />
           ))}
         </Column>
