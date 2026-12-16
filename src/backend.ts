@@ -1,0 +1,104 @@
+import { callable } from "@decky/api";
+
+// SFF: 后端方法面全部重定义（原上游 provider/key/CDP 接口已删除）。
+// 对应后端 main.py Plugin 类的 async 方法。
+
+export interface EnvironmentResult {
+  ok: boolean;
+  engine: boolean;
+  steamRoot: string;
+  slsDir: string;
+  cdnHost: string;
+  workDir: string;
+  pythonVersion?: string;
+  engineError?: string;
+}
+
+export interface GameSearchResult {
+  appId: string;
+  name: string;
+  image: string;
+  price: string;
+}
+
+export interface SearchGamesResponse {
+  ok: boolean;
+  message?: string;
+  results: GameSearchResult[];
+}
+
+export interface JobSnapshot {
+  id: string;
+  kind: string;
+  appId: string;
+  name: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  phase: string;
+  bytesDone: number;
+  bytesTotal: number;
+  error: string;
+  startedAt: number;
+  finishedAt: number;
+  cancelled: boolean;
+  logs: string[];
+}
+
+export interface JobsResponse {
+  ok: boolean;
+  jobs: JobSnapshot[];
+}
+
+export interface InstalledGame {
+  appid: string;
+  name: string;
+  installdir: string;
+  library_index: number | null;
+  library_path: string | null;
+  acf_path: string | null;
+  size_on_disk: number;
+  size_from_depots: number;
+  depots: string[];
+  game_dir: string | null;
+  files_present: boolean;
+}
+
+export interface InstalledResponse {
+  ok: boolean;
+  message?: string;
+  items?: InstalledGame[];
+}
+
+export interface SteamManifestIdsResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  appId?: string;
+  gids?: Record<string, string>;
+  sizes?: Record<string, string>;
+  depots?: Record<string, { dlcAppId?: string; target?: string }>;
+  dlcChecked?: string[];
+  dlcFailed?: string[];
+  branchUpdated?: Record<string, number>;
+}
+
+export const getEnvironment = callable<[], EnvironmentResult>("get_environment");
+export const probeCdn = callable<
+  [], { ok: boolean; host: string; probing?: boolean; message?: string }
+>("probe_cdn");
+export const getJobs = callable<[], JobsResponse>("get_jobs");
+export const searchGames = callable<
+  [query: string, lang: string], SearchGamesResponse
+>("search_games");
+export const getSteamManifestIds = callable<
+  [appId: string], SteamManifestIdsResponse
+>("get_steam_manifest_ids");
+export const startInstall = callable<
+  [appId: string, name: string], { ok: boolean; jobId?: string; code?: string; message?: string }
+>("start_install");
+export const startUninstall = callable<
+  [appId: string, deep: boolean], { ok: boolean; jobId?: string; code?: string; message?: string }
+>("start_uninstall");
+export const cancelJob = callable<
+  [jobId: string], { ok: boolean }
+>("cancel_job");
+export const listInstalled = callable<[], InstalledResponse>("list_installed");

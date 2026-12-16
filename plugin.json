@@ -1,0 +1,11 @@
+{
+  "name": "SFF Deck",
+  "author": "decksteamtools",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["steam", "droiddeck"],
+    "description": "DroidDeck 游戏获取与管理：搜索、下载安装（sff_dd 引擎）、卸载与清理。",
+    "image": "https://raw.githubusercontent.com/Hintay/decky-manifest-downloader/main/assets/screenshots/overview.png"
+  }
+}

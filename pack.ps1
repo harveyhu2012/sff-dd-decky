@@ -1,0 +1,143 @@
+﻿<#
+  打包 SFF Deck Decky 插件为可安装 zip：<插件目录的上一层>\sff-dd-decky.zip
+
+  前置要求：
+    1) dist/index.js 已构建（pnpm run build）
+    2) sff_dd/ 引擎目录已复制到本目录（或用 -EngineFrom 指定源路径）
+
+  用法：
+    powershell -ExecutionPolicy Bypass -File pack.ps1
+    powershell -ExecutionPolicy Bypass -File pack.ps1 -EngineFrom d:\code\decksteamtools\sff-droiddeck
+
+  校验策略：dist/index.js 必须存在；sff_dd 目录必须存在（缺引擎宁可中止，
+  否则装到设备上"设置页会显示引擎缺失"，白跑一趟）。
+#>
+param(
+    [string]$EngineFrom = ''
+)
+$ErrorActionPreference = 'Stop'
+
+$src = $PSScriptRoot
+if ([string]::IsNullOrEmpty($src)) { $src = 'd:\code\decksteamtools\sff-dd-decky' }
+$parent = Split-Path -Parent $src
+
+# SFF: buildid 每次打包都变（本地时间 + 短随机后缀），
+# zip 文件名与前端版本标记都带它——装没装上新版一眼可辨。
+$buildId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$rand = Get-Random -Maximum 9999
+$buildId = "$buildId-$rand"
+$out    = Join-Path $parent ("sff-dd-decky-" + $buildId + ".zip")
+
+# ---------------------------------------------------------------
+# 1) 前置校验
+# ---------------------------------------------------------------
+Write-Output '=== 检查构建产物 ==='
+$distIndex = Join-Path $src 'dist\index.js'
+if (-not (Test-Path -LiteralPath $distIndex)) {
+    Write-Output 'ERROR: 缺少 dist\index.js，请先运行 pnpm run build'
+    exit 1
+}
+$distSize = (Get-Item -LiteralPath $distIndex).Length
+Write-Output ("  OK   dist\index.js  {0:N0} 字节" -f $distSize)
+
+# 引擎目录：优先用本目录的，其次从 -EngineFrom\sff-dd-decky 复制
+$engineDst = Join-Path $src 'sff_dd'
+if (-not (Test-Path -LiteralPath $engineDst)) {
+    if ([string]::IsNullOrEmpty($EngineFrom)) {
+        # $parent 就是工作区根（d:\code\decksteamtools），sff-droiddeck 在其下
+        $EngineFrom = Join-Path $parent 'sff-droiddeck'
+    }
+    $engineSrc = Join-Path $EngineFrom 'sff_dd'
+    if (Test-Path -LiteralPath $engineSrc) {
+        Write-Output ("  复制引擎 {0} -> {1}" -f $engineSrc, $engineDst)
+        Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
+    } else {
+        Write-Output ''
+        Write-Output ("ERROR: 缺少下载引擎目录 {0}" -f $engineDst)
+        Write-Output ("  也未在 {0} 找到 sff_dd" -f $EngineFrom)
+        Write-Output '请用 -EngineFrom 指定 sff-droiddeck 项目路径后重试'
+        exit 1
+    }
+}
+$engineFiles = (Get-ChildItem -LiteralPath $engineDst -Filter '*.py' -File).Count
+if ($engineFiles -lt 10) {
+    Write-Output ("ERROR: 引擎目录不完整（只有 {0} 个 .py，应有 17 个左右）" -f $engineFiles)
+    exit 1
+}
+Write-Output ("  OK   sff_dd 引擎   {0} 个 .py 文件" -f $engineFiles)
+
+# ---------------------------------------------------------------
+# 2) 暂存并压缩
+# ---------------------------------------------------------------
+$stage = Join-Path $env:TEMP ('sff-dd-stage-' + [guid]::NewGuid().ToString('N'))
+$dst   = Join-Path $stage 'sff-dd-decky'
+New-Item -ItemType Directory -Path $dst -Force | Out-Null
+
+$items = @('dist', 'sff_dd', 'main.py', 'job_manager.py', 'manifest_tools.py',
+           'plugin.json', 'package.json', 'LICENSE', 'README.md')
+foreach ($n in $items) {
+    $p = Join-Path $src $n
+    if (Test-Path -LiteralPath $p) {
+        Copy-Item -LiteralPath $p -Destination $dst -Recurse -Force
+    }
+}
+
+# 引擎瘦身：fallback JSON（66 MB）是 depotkeys.db 的冗余源，不随插件分发；
+# depotkeys.db（40 MB）是解密 chunk 必需的 key 池，必须保留。
+# __pycache__ 纯垃圾。
+$stagedEngine = Join-Path $dst 'sff_dd'
+$json = Join-Path $stagedEngine 'cache\fallback_depotkeys.json'
+if (Test-Path -LiteralPath $json) { Remove-Item -LiteralPath $json -Force }
+$pycache = Join-Path $stagedEngine '__pycache__'
+if (Test-Path -LiteralPath $pycache) { Remove-Item -LiteralPath $pycache -Recurse -Force }
+$db = Join-Path $stagedEngine 'cache\depotkeys.db'
+if (-not (Test-Path -LiteralPath $db)) {
+    Write-Output 'ERROR: 引擎缺 cache\depotkeys.db（key 池）。没有它无法解密 chunk。'
+    Write-Output '  请先在 PC 上生成：python -m sff_dd.depotkeys（在 sff-droiddeck 目录）'
+    exit 1
+}
+Write-Output '  OK   key 池 depotkeys.db 已包含，冗余 JSON 已排除'
+
+# 把 buildId 写进前端源码再重新构建，保证「zip 文件名 == 页面显示的 build」
+$idxSrc = Join-Path $src 'src\index.tsx'
+$idxRaw = Get-Content -LiteralPath $idxSrc -Raw -Encoding UTF8
+$idxNew = $idxRaw -replace '<span>build [0-9a-zA-Z\-]+</span>', ('<span>build ' + $buildId + '</span>')
+if ($idxNew -eq $idxRaw) {
+    Write-Output 'ERROR: 未能替换 index.tsx 里的 build 标记（模式不匹配）'
+    exit 1
+}
+Set-Content -LiteralPath $idxSrc -Value $idxNew -Encoding UTF8 -NoNewline
+Push-Location $src
+# rollup 会把进度写到 stderr，PS5.1 视非空 stderr 为 NativeCommandError——
+# 全部重定向到临时文件，只看退出码
+cmd /c "pnpm run build > build_out.txt 2>&1"
+$buildExit = $LASTEXITCODE
+Pop-Location
+if (Test-Path (Join-Path $src 'build_out.txt')) {
+    Remove-Item (Join-Path $src 'build_out.txt') -Force
+}
+if ($buildExit -ne 0 -or -not (Test-Path (Join-Path $src 'dist\index.js'))) {
+    Write-Output 'ERROR: 打包脚本内重新构建失败'
+    exit 1
+}
+Copy-Item -LiteralPath (Join-Path $src 'dist\index.js') -Destination (Join-Path $dst 'dist\index.js') -Force
+Write-Output ("  OK   前端 build 标记 = " + $buildId)
+
+if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+Compress-Archive -Path $dst -DestinationPath $out -Force
+Remove-Item -LiteralPath $stage -Recurse -Force
+
+# ---------------------------------------------------------------
+# 3) 回验
+# ---------------------------------------------------------------
+$zip = Get-Item -LiteralPath $out
+if ($zip.Length -lt 10KB) {
+    Write-Output 'ERROR: zip 体积异常（小于 10KB），可能压缩失败'
+    exit 1
+}
+Write-Output ''
+Write-Output ('打包完成: ' + $out)
+Write-Output ("  大小 {0:N0} 字节" -f $zip.Length)
+Write-Output ''
+Write-Output '装机验证：DroidDeck -> More -> Decky -> 插件 -> 从 ZIP 安装'
+Write-Output '装后先看「设置」页：引擎/Steam/SLS 三行应全为绿色标签。'

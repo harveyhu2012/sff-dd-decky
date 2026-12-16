@@ -1,0 +1,498 @@
+# -*- coding: utf-8 -*-
+"""SFF Deck — DroidDeck 游戏获取 Decky 插件后端。
+
+由 decky-manifest-downloader 壳改造而来（plans/sff-dd-decky-换壳计划.md）：
+  * 删除了 Hubcap / Ryuu / ManifestHub2 key 与 CDP 浏览器取 key 全部逻辑（本项目免 key）；
+  * 保留 steamcmd AppInfo 查询（含 DLC depot 处理）；
+  * 下载执行换成 sff_dd.pipeline（纯标准库下载引擎，见 ../sff-droiddeck/）；
+  * 长任务用 job_manager.py 管理，asyncio.to_thread 桥接。
+
+与上游的差异点都用「SFF:」注释标注。
+"""
+
+import asyncio
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import decky
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import job_manager
+# SFF: manifest_tools 不在顶层 import——它含 PEP 604 语法（str | None，
+# Python 3.10+），容器 Python 3.9 下 import 即 TypeError，会把整个后端
+# 带死（实机 BUG1/4 复发的根因）。当前精简版 main.py 不使用它；
+# 后续 Lua 功能需要时再按需降级语法后引入。
+
+# SFF: 引入下载引擎。插件 zip 打包时 sff_dd/ 目录随 main.py 一起分发。
+# 注意：import 必须整体包 try——DroidDeck 的 Python 版本/依赖与 PC 不同，
+# 任何一条 import 抛错都会让整个 main.py 加载失败、全部 RPC 无响应
+# （实机四 BUG 的共同根因）。
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+_ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
+appinfo = cdn = chunk_dl = deep_clean = installer = None
+sff_library = sff_manifest = manifest_ids = pipeline = None
+storesearch = uninstaller = None
+_ENGINE_ERROR = "引擎目录不存在（插件打包不完整）"
+if os.path.isdir(_ENGINE_DIR) and _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+    try:
+        from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
+                            library as sff_library, manifest as sff_manifest,
+                            manifest_ids, pipeline, storesearch, uninstaller)
+        _ENGINE_ERROR = ""
+    except Exception as _exc:
+        import traceback as _tb
+        _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
+        appinfo = cdn = chunk_dl = deep_clean = installer = None
+        sff_library = sff_manifest = manifest_ids = pipeline = None
+        storesearch = uninstaller = None
+        # 日志此刻可能还不可用，先落一份到插件目录便于抓取
+        try:
+            with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
+                      "w", encoding="utf-8") as _f:
+                _f.write(_ENGINE_ERROR)
+        except OSError:
+            pass
+
+
+# SFF: 保留上游的 steamcmd 常量与 DLC 上限
+STEAMCMD_BASE_URL = "https://api.steamcmd.net/v1/info"
+MAX_DLC_APPINFO_REQUESTS = 48
+
+# SFF: 下载工作目录（DroidDeck 上建议放 SD 卡；默认插件 runtime 目录）
+WORK_DIR_ENV = "SFF_DD_WORK_DIR"
+
+# SFF: 并发下载线程数——容器内 IO 与 CPU 有限，8 是 GUI/CLI 实测稳妥值
+DOWNLOAD_WORKERS = 8
+
+
+def _work_dir():
+    custom = os.environ.get(WORK_DIR_ENV, "").strip()
+    if custom:
+        return custom
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "work")
+
+
+# ---------------------------------------------------------------------------
+# steamcmd AppInfo 查询（保留自上游，公开 depot 收集部分）
+# ---------------------------------------------------------------------------
+def _collect_public_depots(depots: dict, gids: dict, sizes: dict, info: dict,
+                           dlc_app_id: str = "") -> None:
+    """把 AppInfo 的公开分支 depot 汇总进 gids/sizes/info（上游逻辑）。"""
+    if not isinstance(depots, dict):
+        return
+    for depot_id, meta in depots.items():
+        if not isinstance(depot_id, str) or not depot_id.isdigit():
+            continue  # branches / baselanguages 等元数据键
+        if not isinstance(meta, dict):
+            continue
+        config = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+        oslist = str(config.get("oslist") or "")
+        if oslist and "windows" not in oslist:
+            continue
+        manifests = meta.get("manifests")
+        public = manifests.get("public") if isinstance(manifests, dict) else {}
+        if not isinstance(public, dict):
+            continue
+        gid = str(public.get("gid") or "")
+        if not gid:
+            continue
+        gids[depot_id] = gid
+        size = str(public.get("size") or "")
+        if size:
+            sizes[depot_id] = size
+        entry = {}
+        if dlc_app_id:
+            entry["dlcAppId"] = dlc_app_id
+        elif config.get("oslist") or config.get("language"):
+            entry["target"] = " ".join(
+                str(x) for x in (config.get("oslist"), config.get("language")) if x)
+        if entry:
+            info[depot_id] = entry
+
+
+def _fetch_appinfo(app_id: str):
+    """steamcmd AppInfo 拉取（上游逻辑，返回 None 表示请求失败）。"""
+    url = STEAMCMD_BASE_URL + "/" + app_id
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "sff-dd-decky/0.1"})
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        app = (data.get("data") or {}).get(app_id)
+        return app if isinstance(app, dict) else None
+    except Exception:
+        decky.logger.warning("steamcmd appinfo fetch failed for %s", app_id, exc_info=True)
+        return None
+
+
+def _dlc_ids_with_own_depots(app, wanted_ids, known_depots):
+    """hasdepotsindlc=1 时，DLC 的 depot 只在 DLC 自己的 AppInfo 里（上游补丁）。"""
+    depots = app.get("depots") if isinstance(app.get("depots"), dict) else {}
+    if str(depots.get("hasdepotsindlc", "")) != "1":
+        return []
+    extended = app.get("extended") if isinstance(app.get("extended"), dict) else {}
+    listed = [d.strip() for d in str(extended.get("listofdlc", "")).split(",")
+              if d.strip().isdigit()]
+    return [d for d in listed
+            if d in wanted_ids and d not in known_depots][:MAX_DLC_APPINFO_REQUESTS]
+
+
+def get_steam_manifest_ids(app_id: str) -> dict:
+    """公开分支 manifest gid 汇总（用于更新检测与 Depot 展示）。
+
+    SFF: 相比上游去掉 wanted_ids 过滤与 lua 联动，DroidDeck 场景
+    直接返回全部 windows depot 的公开 gid。
+    """
+    normalized = str(app_id).strip()
+    if not normalized.isdigit():
+        return {"ok": False, "code": "invalid_app_id", "message": "AppID 必须是数字"}
+    app = _fetch_appinfo(normalized)
+    if app is None:
+        return {"ok": False, "code": "steamcmd_failed",
+                "message": "steamcmd.net 请求失败"}
+    depots = app.get("depots") if isinstance(app.get("depots"), dict) else {}
+    gids, sizes, info = {}, {}, {}
+    _collect_public_depots(depots, gids, sizes, info)
+    branch_updated = {}
+    public = depots.get("branches", {}).get("public", {}) if isinstance(
+        depots.get("branches"), dict) else {}
+    value = str(public.get("timeupdated") or "")
+    if value.isdigit():
+        branch_updated[normalized] = int(value)
+
+    dlc_ids = _dlc_ids_with_own_depots(app, set(), set(gids))
+    failed_dlc = []
+    if dlc_ids:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_fetch_appinfo, dlc_ids))
+        for dlc_id, dlc_app in zip(dlc_ids, results):
+            if dlc_app is None:
+                failed_dlc.append(dlc_id)
+                continue
+            dlc_depots = dlc_app.get("depots")
+            if isinstance(dlc_depots, dict):
+                _collect_public_depots(dlc_depots, gids, sizes, info,
+                                       dlc_app_id=dlc_id)
+                dlc_branches = dlc_depots.get("branches", {})
+                if isinstance(dlc_branches, dict):
+                    dlc_public = dlc_branches.get("public", {})
+                    if isinstance(dlc_public, dict):
+                        v = str(dlc_public.get("timeupdated") or "")
+                        if v.isdigit():
+                            branch_updated[dlc_id] = int(v)
+    return {"ok": True, "appId": normalized, "gids": gids, "sizes": sizes,
+            "depots": info, "dlcChecked": [d for d in dlc_ids if d not in failed_dlc],
+            "dlcFailed": failed_dlc, "branchUpdated": branch_updated}
+
+
+# ---------------------------------------------------------------------------
+# 下载进度 → Job 桥接（SFF 核心）
+# ---------------------------------------------------------------------------
+def _json_safe(obj):
+    """把返回值里所有 Path / 其他非 JSON 类型转成基本类型。
+
+    Decky RPC 层用 json.dumps 序列化返回值，PosixPath 会直接 TypeError
+    （实机日志：Object of type PosixPath is not JSON serializable）。
+    sff_dd 返回的 dict 里散落着 Path 对象，所有 RPC 出口统一过一遍。
+    """
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, os.PathLike):
+        return str(obj)
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)  # 兜底：任何其他对象转字符串展示
+
+
+def _job_progress_sink(job):
+    """把 sff_dd 的 progress 事件接到 Job 上（总量预分配 + depot 加权）。
+
+    口径说明（修复实机 -1/-1 与容量虚高）：
+      * `start` 事件的 bytes 是**单个 depot** 的 cb_disk_original；
+      * `chunk_ok` 的 bytes 是**单 depot 内**的已下载累计（done_bytes），
+        两个 depot 各自从 0 重新计数；
+      * 因此任务级进度 = 已完成 depot 的 bytes 终值之和 + 当前 depot 的
+        chunk_ok 累计；任务级总量 = 所有 depot 的 start.bytes 之和。
+      * done 事件（该 depot 收尾）后 bytes 累计进 base。
+    """
+    state = {"base": 0, "total": 0, "cur_depot_bytes": 0}
+
+    def sink(event):
+        if job.cancelled:
+            raise KeyboardInterrupt("cancelled")
+        if isinstance(event, str):
+            job.set_phase(event)
+            return
+        kind = event.get("type")
+        if kind == "start":
+            # 新 depot 开始：上一个 depot 的累计已并入 base（见 done 分支），
+            # 这里直接换当前 depot 计数，并把总量累加（一次性的）
+            state["cur_depot_bytes"] = 0
+            depot_bytes = int(event.get("bytes") or 0)
+            state["total"] += depot_bytes
+            job.set_progress(state["base"], state["total"])
+            job.set_phase("[下载] depot {}: {} 个文件 / {:.1f} MB".format(
+                event.get("depot"), event.get("files"), depot_bytes / 1048576.0))
+        elif kind == "chunk_ok":
+            done, total = event.get("done"), event.get("total")
+            state["cur_depot_bytes"] = int(event.get("bytes") or 0)
+            job.set_progress(state["base"] + state["cur_depot_bytes"],
+                             state["total"])
+            if done == total or (isinstance(done, int) and done % 50 == 0):
+                job.log("  [{}/{}] {} 累计 {:.1f} MB".format(
+                    done, total, event.get("rel"),
+                    state["cur_depot_bytes"] / 1048576.0))
+        elif kind == "chunk_fail":
+            job.log("  [失败] {} {}".format(event.get("rel"), event.get("reason")))
+        elif kind == "done":
+            # depot 收尾：把该 depot 实际字节数并入 base，供下一个 depot 接力
+            done_bytes = int(event.get("bytes") or 0)
+            state["base"] += done_bytes
+            state["cur_depot_bytes"] = 0
+            job.log("[完成] depot {}: ok={} fail={} {:.1f} MB".format(
+                event.get("depot"), event.get("ok"), event.get("fail"),
+                done_bytes / 1048576.0))
+        else:
+            job.log(pipeline.format_event(event) if pipeline else str(event))
+    return sink
+
+
+def _run_install_job(job, appid):
+    """安装任务体：完整 pipeline（查询→下载→落盘）。"""
+    if pipeline is None:
+        raise RuntimeError("下载引擎 sff_dd 未随插件分发")
+    work_dir = _work_dir()
+    os.makedirs(work_dir, exist_ok=True)
+    sink = _job_progress_sink(job)
+    job.set_phase("== 开始安装 {} ==".format(appid))
+    result = pipeline.run(
+        appid, work_dir,
+        steam_root=None, sls_dir=None,          # sff_dd 自动探测
+        workers=DOWNLOAD_WORKERS,
+        download_only=False, apply=True, force=True,
+        verify_existing=True, progress=sink, keep_cache=False)
+    # install 是 InstallReport 对象，describe() 返回落盘清单行
+    report = result.get("install")
+    lines = report.describe() if report is not None and hasattr(report, "describe") else []
+    job.set_progress(1, 1)
+    job.finish_ok("\n".join(lines) if lines else "安装完成")
+
+
+def _run_uninstall_job(job, appid, deep):
+    if deep:
+        if deep_clean is None:
+            raise RuntimeError("下载引擎 sff_dd 未随插件分发")
+        job.set_phase("== 彻底清理 {}（dry_run 预检）==".format(appid))
+        report = deep_clean.clean_one(appid, dry_run=True)
+        job.log(report.describe() if hasattr(report, "describe") else str(report))
+        job.set_phase("== 执行彻底清理 {} ==".format(appid))
+        report = deep_clean.clean_one(appid, dry_run=False)
+        job.finish_ok(report.describe() if hasattr(report, "describe") else str(report))
+    else:
+        if uninstaller is None:
+            raise RuntimeError("下载引擎 sff_dd 未随插件分发")
+        job.set_phase("== 卸载 {} ==".format(appid))
+        report = uninstaller.uninstall(appid, dry_run=False)
+        job.finish_ok(report.describe())
+
+
+def _run_search(query, lang="schinese"):
+    """storesearch 在线搜索（限速敏感，缓存策略沿用 sff_dd 实现）。"""
+    if storesearch is None:
+        raise RuntimeError("下载引擎 sff_dd 未随插件分发")
+    results = storesearch.search(query, lang=lang)
+    return [{"appId": g.appid, "name": g.name, "image": g.image,
+             "price": g.price} for g in results]
+
+
+def _list_installed():
+    if sff_library is None:
+        return {"ok": False, "message": "下载引擎未随插件分发"}
+    try:
+        steam_root = installer.detect_steam_root() if installer else None
+        sls_dir = installer.detect_sls_dir() if installer else None
+        items = sff_library.list_installed(steam_root, sls_dir)
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        decky.logger.exception("list_installed failed")
+        return {"ok": False, "message": str(exc)}
+
+
+class Plugin:
+    async def _unload(self):
+        decky.logger.info("SFF Deck backend stopped")
+
+    async def _uninstall(self):
+        decky.logger.info("SFF Deck backend uninstalled")
+
+    # ---------------- 环境与状态 ----------------
+    async def get_environment(self) -> dict:
+        """环境自检（快速路径）：引擎是否分发 + steam/sls 目录探测。
+
+        注意：这里绝不做 CDN 测速——pick_fastest_host 最多 4 节点 × 6 秒
+        超时，网络差时把请求拖死 30 秒以上，前端会一直显示"正在读取"。
+        测速独立成 probe_cdn，由设置页按钮显式触发。
+        探测结果进程内缓存：detect 是全盘扫描，DroidDeck 上可能 >8s，
+        不能每次轮询都跑。
+        """
+        engine_ok = pipeline is not None
+        env = {"ok": True, "engine": engine_ok,
+               "steamRoot": self._env_cache.get("steamRoot", ""),
+               "slsDir": self._env_cache.get("slsDir", ""),
+               "cdnHost": self._env_cache.get("cdnHost", ""),
+               "workDir": _work_dir(),
+               "pythonVersion": sys.version.split()[0],
+               "engineError": _ENGINE_ERROR,
+               "probing": False}
+        if engine_ok and installer and not self._env_cache.get("probing"):
+            self._env_cache["probing"] = True
+            try:
+                steam_root = await asyncio.to_thread(
+                    installer.detect_steam_root)
+                self._env_cache["steamRoot"] = str(steam_root or "")
+            except Exception:
+                decky.logger.exception("detect_steam_root failed")
+                self._env_cache["steamRoot"] = ""
+            try:
+                sls_dir = await asyncio.to_thread(installer.detect_sls_dir)
+                self._env_cache["slsDir"] = str(sls_dir or "")
+            except Exception:
+                decky.logger.exception("detect_sls_dir failed")
+                self._env_cache["slsDir"] = ""
+            finally:
+                self._env_cache["probing"] = False
+            env["steamRoot"] = self._env_cache["steamRoot"]
+            env["slsDir"] = self._env_cache["slsDir"]
+        # 首次还没探完时 probing=True，前端显示探测中而不是错误
+        env["probing"] = bool(self._env_cache.get("probing"))
+        return _json_safe(env)
+
+    _env_cache = {"steamRoot": "", "slsDir": "", "cdnHost": "", "probing": False}
+
+    _cdn_probe_cache = {"host": "", "probing": False}
+
+    async def probe_cdn(self) -> dict:
+        """显式触发 CDN 节点测速（设置页按钮）。结果缓存在实例上。"""
+        if pipeline is None or cdn is None:
+            return {"ok": False, "host": "", "message": "引擎未分发"}
+        cache = self._cdn_probe_cache
+        if cache["probing"]:
+            return {"ok": True, "host": cache["host"], "probing": True}
+        cache["probing"] = True
+        try:
+            host = await asyncio.to_thread(cdn.pick_fastest_host) or ""
+            cache["host"] = host
+            return {"ok": True, "host": host, "probing": False}
+        except Exception as exc:
+            decky.logger.exception("cdn probe failed")
+            return {"ok": False, "host": "", "message": str(exc), "probing": False}
+        finally:
+            cache["probing"] = False
+
+    async def _main(self):
+        """Decky 生命周期：插件加载完成、开始接收 RPC 之前调用（模板必需）。"""
+        os.makedirs(_work_dir(), exist_ok=True)
+        if _ENGINE_ERROR:
+            decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
+        else:
+            decky.logger.info("SFF Deck backend started（引擎已加载）")
+
+    async def _unload(self):
+        decky.logger.info("SFF Deck backend stopped")
+
+    async def _uninstall(self):
+        decky.logger.info("SFF Deck backend uninstalled")
+
+    async def _migration(self):
+        pass
+
+    async def get_jobs(self) -> dict:
+        try:
+            # job_manager 模块级单例是 job_manager.job_manager（JobManager 实例），
+            # prune/snapshot_all 都是实例方法——曾误写成模块级调用导致
+            # AttributeError 每秒刷屏（实机 BUG1 真因：队列永远为空）。
+            job_manager.job_manager.prune()
+            return {"ok": True, "jobs": job_manager.job_manager.snapshot_all()}
+        except Exception as exc:
+            decky.logger.exception("get_jobs failed")
+            return {"ok": False, "message": str(exc), "jobs": []}
+
+    # ---------------- 搜索与元数据 ----------------
+    async def search_games(self, query: str, lang: str = "schinese") -> dict:
+        try:
+            q = str(query or "").strip()
+            if not q:
+                return {"ok": True, "results": []}
+            results = await asyncio.to_thread(_run_search, q, lang)
+            return {"ok": True, "results": results}
+        except Exception as exc:
+            decky.logger.exception("search_games failed")
+            return {"ok": False, "message": str(exc), "results": []}
+
+    async def get_steam_manifest_ids(self, app_id: str) -> dict:
+        return await asyncio.to_thread(get_steam_manifest_ids, str(app_id))
+
+    # ---------------- 长任务 ----------------
+    async def start_install(self, app_id: str, name: str = "") -> dict:
+        try:
+            normalized = str(app_id).strip()
+            if not normalized.isdigit():
+                return {"ok": False, "code": "invalid_app_id",
+                        "message": "AppID 必须是数字"}
+            if pipeline is None:
+                return {"ok": False, "code": "engine_missing",
+                        "message": "引擎未加载：" + _ENGINE_ERROR}
+            job, error = job_manager.job_manager.submit(
+                "install", normalized, name,
+                target=lambda j: _run_install_job(j, normalized))
+            if error:
+                return {"ok": False, "code": error,
+                        "message": "已有任务进行中" if error == "busy" else error}
+            return {"ok": True, "jobId": job.id}
+        except Exception as exc:
+            decky.logger.exception("start_install failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def start_uninstall(self, app_id: str, deep: bool = False) -> dict:
+        try:
+            normalized = str(app_id).strip()
+            if not normalized.isdigit():
+                return {"ok": False, "code": "invalid_app_id",
+                        "message": "AppID 必须是数字"}
+            if uninstaller is None:
+                return {"ok": False, "code": "engine_missing",
+                        "message": "引擎未加载：" + _ENGINE_ERROR}
+            job, error = job_manager.job_manager.submit(
+                "deep_clean" if deep else "uninstall", normalized,
+                target=lambda j: _run_uninstall_job(j, normalized, bool(deep)))
+            if error:
+                return {"ok": False, "code": error,
+                        "message": "已有任务进行中" if error == "busy" else error}
+            return {"ok": True, "jobId": job.id}
+        except Exception as exc:
+            decky.logger.exception("start_uninstall failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def cancel_job(self, job_id: str) -> dict:
+        return {"ok": job_manager.job_manager.cancel(str(job_id))}
+
+    # ---------------- 已装列表 ----------------
+    async def list_installed(self) -> dict:
+        # sff_dd 返回的 info 里 library_path/acf_path/game_dir 都是 Path，
+        # 必须过 _json_safe，否则 RPC 序列化 TypeError（同 get_environment）
+        try:
+            result = await asyncio.to_thread(_list_installed)
+            return _json_safe(result)
+        except Exception as exc:
+            decky.logger.exception("list_installed failed")
+            return {"ok": False, "message": str(exc), "items": []}
+
+
+# decky 后端导出
+plugin = Plugin()

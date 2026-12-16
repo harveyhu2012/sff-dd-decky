@@ -1,0 +1,70 @@
+# SFF Deck 项目忽略项（构建产物与打包物不进 git）
+dist/
+out/
+sff-dd-decky-*.zip
+sff-dd.zip
+test_result.txt
+trace.txt
+build_out.txt
+engine_import_error.log
+
+# 引擎目录是打包时从 sff-droiddeck 复制的副本，源在 ../sff-droiddeck/sff_dd
+sff_dd/
+
+lib-cov
+*.seed
+*.log
+*.csv
+*.dat
+*.out
+*.pid
+*.gz
+*.swp
+
+pids
+logs
+results
+tmp
+
+# Coverage reports
+coverage
+
+# API keys and secrets
+.env
+
+# Dependency directory
+node_modules
+bower_components
+.pnpm-store
+
+# Editors
+.idea
+*.iml
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Ignore built ts files
+dist/
+
+__pycache__/
+
+/.yalc
+yalc.lock
+
+.vscode/settings.json
+
+# Ignore output folder
+
+backend/out
+
+# Make sure to ignore any instance of the loader's decky_plugin.py
+decky_plugin.py
+
+# Ignore decky CLI for building plugins
+out
+out/*
+cli/
+cli/*
+cli/decky
