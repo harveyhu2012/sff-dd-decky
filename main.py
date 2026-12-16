@@ -302,13 +302,16 @@ def _job_progress_sink(job):
         kind = event.get("type")
         if kind == "start":
             # 新 depot 开始：上一个 depot 的累计已并入 base（见 done 分支），
-            # 这里直接换当前 depot 计数，并把总量累加（一次性的）
+            # 这里直接换当前 depot 计数。total 只增不减（去重后 plan 基准）。
             state["cur_depot_bytes"] = 0
             depot_bytes = int(event.get("bytes") or 0)
             state["total"] += depot_bytes
-            job.set_progress(state["base"], state["total"])
-            job.set_phase("[下载] depot {}: {} 个文件 / {:.1f} MB".format(
+            job.set_progress(state["base"], max(state["total"], state["base"]))
+            job.log("[下载] depot {}: {} 个文件 / {:.1f} MB".format(
                 event.get("depot"), event.get("files"), depot_bytes / 1048576.0))
+            decky.logger.info("[安装 %s] 下载 depot %s: %d 文件 / %.1f MB",
+                              job.appid, event.get("depot"),
+                              event.get("files") or 0, depot_bytes / 1048576.0)
         elif kind == "chunk_ok":
             done, total = event.get("done"), event.get("total")
             state["cur_depot_bytes"] = int(event.get("bytes") or 0)
@@ -320,14 +323,22 @@ def _job_progress_sink(job):
                     state["cur_depot_bytes"] / 1048576.0))
         elif kind == "chunk_fail":
             job.log("  [失败] {} {}".format(event.get("rel"), event.get("reason")))
+            decky.logger.warning("[安装 %s] chunk 失败 %s: %s",
+                                 job.appid, event.get("rel"),
+                                 event.get("reason"))
         elif kind == "done":
             # depot 收尾：把该 depot 实际字节数并入 base，供下一个 depot 接力
             done_bytes = int(event.get("bytes") or 0)
             state["base"] += done_bytes
             state["cur_depot_bytes"] = 0
+            job.set_progress(state["base"], max(state["total"], state["base"]))
             job.log("[完成] depot {}: ok={} fail={} {:.1f} MB".format(
                 event.get("depot"), event.get("ok"), event.get("fail"),
                 done_bytes / 1048576.0))
+            decky.logger.info("[安装 %s] depot %s 完成: ok=%s fail=%s %.1f MB",
+                              job.appid, event.get("depot"),
+                              event.get("ok"), event.get("fail"),
+                              done_bytes / 1048576.0)
         else:
             job.log(pipeline.format_event(event) if pipeline else str(event))
     return sink
@@ -350,7 +361,7 @@ def _run_install_job(job, appid):
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
     lines = report.describe() if report is not None and hasattr(report, "describe") else []
-    job.set_progress(1, 1)
+    # 保持真实下载字节收尾——之前 set_progress(1, 1) 会把显示伪装成 1B/1B
     job.finish_ok("\n".join(lines) if lines else "安装完成")
 
 
@@ -487,6 +498,8 @@ class Plugin:
 
     # ---------------- 搜索与元数据 ----------------
     async def search_games(self, query: str, lang: str = "schinese") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR, "results": []}
         try:
             q = str(query or "").strip()
             if not q:
