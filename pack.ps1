@@ -101,9 +101,9 @@ Write-Output '  OK   key 池 depotkeys.db 已包含，冗余 JSON 已排除'
 # 把 buildId 写进前端源码再重新构建，保证「zip 文件名 == 页面显示的 build」
 $idxSrc = Join-Path $src 'src\index.tsx'
 $idxRaw = Get-Content -LiteralPath $idxSrc -Raw -Encoding UTF8
-$idxNew = $idxRaw -replace '<span>build [0-9a-zA-Z\-]+</span>', ('<span>build ' + $buildId + '</span>')
+$idxNew = $idxRaw -replace 'const BUILD_ID = "[^"]*"', ('const BUILD_ID = "' + $buildId + '"')
 if ($idxNew -eq $idxRaw) {
-    Write-Output 'ERROR: 未能替换 index.tsx 里的 build 标记（模式不匹配）'
+    Write-Output 'ERROR: 未能替换 index.tsx 里的 BUILD_ID 常量（模式不匹配）'
     exit 1
 }
 Set-Content -LiteralPath $idxSrc -Value $idxNew -Encoding UTF8 -NoNewline
