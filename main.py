@@ -27,44 +27,78 @@ import job_manager
 # 后续 Lua 功能需要时再按需降级语法后引入。
 
 # SFF: 引入下载引擎。插件 zip 打包时 sff_dd/ 目录随 main.py 一起分发。
-# 注意：import 必须整体包 try——DroidDeck 的 Python 版本/依赖与 PC 不同，
-# 任何一条 import 抛错都会让整个 main.py 加载失败、全部 RPC 无响应
-# （实机四 BUG 的共同根因）。
+# 注意：引擎采用「惰性加载」——绝不在 main.py import 时做一次性判定。
+# 实机教训：Decky 沙箱挂载时序不定，main.py 被加载的那一刻插件目录
+# 可能尚未就绪，os.path.isdir 返回 False → 引擎永远 None（20:53 日志
+# 显示同一进程 12 秒后路径探测完全正常，但 import 已被跳过）。
+# 惰性加载 = 首次 RPC 调用时才 import，成功后终身缓存。
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
-appinfo = cdn = chunk_dl = deep_clean = installer = register = None
 _ENGINE_EXPECTED = ("register",)  # 新版引擎必须含的模块（升级完整性检查）
+_ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
+_engine_loaded = False
+
+appinfo = cdn = chunk_dl = deep_clean = installer = register = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
-_ENGINE_ERROR = "引擎目录不存在（插件打包不完整）"
-# 升级完整性预检：Decky 从 ZIP 安装是「合并」不是「替换」——
-# 旧引擎目录会残留（缺新增模块），先检查必需文件是否存在
-for _mod in _ENGINE_EXPECTED:
-    if not os.path.isfile(os.path.join(_ENGINE_DIR, _mod + ".py")):
-        _ENGINE_ERROR = ("引擎目录不完整（缺 {}。py）——"
-                         "请在设备上删除 sff-dd-decky/sff_dd 目录后重新安装").format(_mod)
-if os.path.isdir(_ENGINE_DIR) and not _ENGINE_ERROR and _ENGINE_DIR not in sys.path:
-    sys.path.insert(0, _PLUGIN_DIR)
-    try:
-        from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
-                            library as sff_library, manifest as sff_manifest,
-                            manifest_ids, pipeline, register, storesearch,
-                            uninstaller)
-        _ENGINE_ERROR = ""
-    except Exception as _exc:
-        import traceback as _tb
-        _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
-        appinfo = cdn = chunk_dl = deep_clean = installer = register = None
-        sff_library = sff_manifest = manifest_ids = pipeline = None
-        storesearch = uninstaller = None
-        # 日志此刻可能还不可用，先落一份到插件目录便于抓取
-        try:
-            with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
-                      "w", encoding="utf-8") as _f:
-                _f.write(_ENGINE_ERROR)
-        except OSError:
-            pass
 
+
+def _ensure_engine():
+    """惰性加载引擎。成功返回 True；失败返回 False（_ENGINE_ERROR 有详情）。
+
+    加载成功后缓存 _engine_loaded=True，后续调用零开销；
+    失败不重试 import 本身（Python 模块缓存），但错误信息保留供展示。
+    """
+    global _engine_loaded, _ENGINE_ERROR
+    global appinfo, cdn, chunk_dl, deep_clean, installer, register
+    global sff_library, sff_manifest, manifest_ids, pipeline
+    global storesearch, uninstaller
+    if _engine_loaded:
+        return True
+    with _ENGINE_LOCK:
+        if _engine_loaded:
+            return True
+        if not os.path.isdir(_ENGINE_DIR):
+            _ENGINE_ERROR = ("引擎目录不存在：{}（插件打包不完整，"
+                             "或 Decky 挂载尚未完成）".format(_ENGINE_DIR))
+            return False
+        # 升级完整性预检：Decky 从 ZIP 安装是「合并」不是「替换」——
+        # 旧引擎目录会残留（缺新增模块），先检查必需文件
+        for _mod in _ENGINE_EXPECTED:
+            if not os.path.isfile(os.path.join(_ENGINE_DIR, _mod + ".py")):
+                _ENGINE_ERROR = ("引擎目录不完整（缺 {}.py）——"
+                                 "请在设备上删除 sff-dd-decky/sff_dd 目录后"
+                                 "重新安装").format(_mod)
+                return False
+        if _ENGINE_DIR not in sys.path:
+            sys.path.insert(0, _PLUGIN_DIR)
+        try:
+            from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
+                                library as sff_library, manifest as sff_manifest,
+                                manifest_ids, pipeline, register, storesearch,
+                                uninstaller)
+            _ENGINE_ERROR = ""
+            _engine_loaded = True
+            decky.logger.info("sff_dd 引擎惰性加载成功")
+            return True
+        except Exception as _exc:
+            import traceback as _tb
+            _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
+            appinfo = cdn = chunk_dl = deep_clean = installer = register = None
+            sff_library = sff_manifest = manifest_ids = pipeline = None
+            storesearch = uninstaller = None
+            decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
+            try:
+                with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
+                          "w", encoding="utf-8") as _f:
+                    _f.write(_ENGINE_ERROR)
+            except OSError:
+                pass
+            return False
+
+
+import threading
+_ENGINE_LOCK = threading.Lock()
 
 # SFF: 保留上游的 steamcmd 常量与 DLC 上限
 STEAMCMD_BASE_URL = "https://api.steamcmd.net/v1/info"
@@ -377,7 +411,7 @@ class Plugin:
         探测结果进程内缓存：detect 是全盘扫描，DroidDeck 上可能 >8s，
         不能每次轮询都跑。
         """
-        engine_ok = pipeline is not None
+        engine_ok = _ensure_engine()
         env = {"ok": True, "engine": engine_ok,
                "steamRoot": self._env_cache.get("steamRoot", ""),
                "slsDir": self._env_cache.get("slsDir", ""),
@@ -386,7 +420,7 @@ class Plugin:
                "pythonVersion": sys.version.split()[0],
                "engineError": _ENGINE_ERROR,
                "probing": False}
-        if engine_ok and installer and not self._env_cache.get("probing"):
+        if engine_ok and not self._env_cache.get("probing"):
             self._env_cache["probing"] = True
             try:
                 self._env_cache["steamRoot"] = detect_steam_root() or ""
@@ -407,8 +441,8 @@ class Plugin:
 
     async def probe_cdn(self) -> dict:
         """显式触发 CDN 节点测速（设置页按钮）。结果缓存在实例上。"""
-        if pipeline is None or cdn is None:
-            return {"ok": False, "host": "", "message": "引擎未分发"}
+        if not _ensure_engine():
+            return {"ok": False, "host": "", "message": _ENGINE_ERROR}
         cache = self._cdn_probe_cache
         if cache["probing"]:
             return {"ok": True, "host": cache["host"], "probing": True}
@@ -468,14 +502,14 @@ class Plugin:
 
     # ---------------- 长任务 ----------------
     async def start_install(self, app_id: str, name: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
         try:
             normalized = str(app_id).strip()
             if not normalized.isdigit():
                 return {"ok": False, "code": "invalid_app_id",
                         "message": "AppID 必须是数字"}
-            if pipeline is None:
-                return {"ok": False, "code": "engine_missing",
-                        "message": "引擎未加载：" + _ENGINE_ERROR}
             job, error = job_manager.job_manager.submit(
                 "install", normalized, name,
                 target=lambda j: _run_install_job(j, normalized))
@@ -488,14 +522,14 @@ class Plugin:
             return {"ok": False, "code": "internal", "message": str(exc)}
 
     async def start_uninstall(self, app_id: str, deep: bool = False) -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
         try:
             normalized = str(app_id).strip()
             if not normalized.isdigit():
                 return {"ok": False, "code": "invalid_app_id",
                         "message": "AppID 必须是数字"}
-            if uninstaller is None:
-                return {"ok": False, "code": "engine_missing",
-                        "message": "引擎未加载：" + _ENGINE_ERROR}
             job, error = job_manager.job_manager.submit(
                 "deep_clean" if deep else "uninstall", normalized,
                 target=lambda j: _run_uninstall_job(j, normalized, bool(deep)))
@@ -524,6 +558,8 @@ class Plugin:
     # ---------------- 全库扫描 + 登记 + 版本固定 ----------------
     async def list_all_games(self) -> dict:
         """全库扫描（含 Steam 自装 / 仅快速卸载的游戏），标注授权状态。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR, "items": []}
         try:
             def _scan():
                 steam_root = detect_steam_root()
@@ -543,9 +579,9 @@ class Plugin:
 
     async def register_game(self, app_id: str, pin: bool = True) -> dict:
         """登记库里已有的游戏（补授权 + 库登记 + 可选版本锁）。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR}
         try:
-            if register is None:
-                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
             report = await asyncio.to_thread(
                 register.register_game, str(app_id).strip(), None, None,
                 bool(pin))
@@ -557,9 +593,9 @@ class Plugin:
 
     async def unregister_game(self, app_id: str) -> dict:
         """撤销登记（移除授权与版本锁，文件/ACF 保留）。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR}
         try:
-            if register is None:
-                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
             report = await asyncio.to_thread(
                 register.unregister_game, str(app_id).strip())
             return {"ok": True, "report": report.describe()}
@@ -569,9 +605,9 @@ class Plugin:
 
     async def pin_manifests(self, app_id: str, pinned: bool = True) -> dict:
         """固定（true）/解除（false）版本锁。固定会清残留 manifest。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR}
         try:
-            if register is None:
-                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
             normalized = str(app_id).strip()
             if pinned:
                 report = await asyncio.to_thread(

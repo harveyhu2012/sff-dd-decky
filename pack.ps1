@@ -59,11 +59,30 @@ if (Test-Path -LiteralPath $engineDst) {
     Remove-Item -LiteralPath $engineDst -Recurse -Force
 }
 Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
+
+# 复制完整性校验：逐文件比对字节数（实机教训：Copy-Item 偶发产出 0 字节
+# 文件——zip 里的 library.py 曾是 0 字节，设备 import 后 sff_library=None）
+$bad = @()
+Get-ChildItem -LiteralPath $engineSrc -Filter '*.py' -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring($engineSrc.Length + 1)
+    $dstFile = Join-Path $engineDst $rel
+    if (-not (Test-Path -LiteralPath $dstFile)) {
+        $bad += "$rel (缺失)"
+    } elseif ((Get-Item -LiteralPath $dstFile).Length -ne $_.Length) {
+        $bad += "$rel (大小 $((Get-Item -LiteralPath $dstFile).Length) != $($_.Length))"
+    }
+}
+if ($bad.Count -gt 0) {
+    Write-Output 'ERROR: 引擎复制不完整：'
+    $bad | ForEach-Object { Write-Output ("  " + $_) }
+    exit 1
+}
 # 确认新引擎的关键模块在（升级完整性哨兵）
 if (-not (Test-Path -LiteralPath (Join-Path $engineDst 'register.py'))) {
     Write-Output 'ERROR: 源引擎缺 register.py（sff-droiddeck 需要先提交该模块）'
     exit 1
 }
+Write-Output '  OK   引擎复制完整性校验通过'
 $engineFiles = (Get-ChildItem -LiteralPath $engineDst -Filter '*.py' -File).Count
 if ($engineFiles -lt 10) {
     Write-Output ("ERROR: 引擎目录不完整（只有 {0} 个 .py，应有 17 个左右）" -f $engineFiles)
