@@ -32,7 +32,7 @@ import job_manager
 # （实机四 BUG 的共同根因）。
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
-appinfo = cdn = chunk_dl = deep_clean = installer = None
+appinfo = cdn = chunk_dl = deep_clean = installer = register = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 _ENGINE_ERROR = "引擎目录不存在（插件打包不完整）"
@@ -41,12 +41,13 @@ if os.path.isdir(_ENGINE_DIR) and _ENGINE_DIR not in sys.path:
     try:
         from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
                             library as sff_library, manifest as sff_manifest,
-                            manifest_ids, pipeline, storesearch, uninstaller)
+                            manifest_ids, pipeline, register, storesearch,
+                            uninstaller)
         _ENGINE_ERROR = ""
     except Exception as _exc:
         import traceback as _tb
         _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
-        appinfo = cdn = chunk_dl = deep_clean = installer = None
+        appinfo = cdn = chunk_dl = deep_clean = installer = register = None
         sff_library = sff_manifest = manifest_ids = pipeline = None
         storesearch = uninstaller = None
         # 日志此刻可能还不可用，先落一份到插件目录便于抓取
@@ -492,6 +493,65 @@ class Plugin:
         except Exception as exc:
             decky.logger.exception("list_installed failed")
             return {"ok": False, "message": str(exc), "items": []}
+
+    # ---------------- 全库扫描 + 登记 + 版本固定 ----------------
+    async def list_all_games(self) -> dict:
+        """全库扫描（含 Steam 自装 / 仅快速卸载的游戏），标注授权状态。"""
+        try:
+            def _scan():
+                steam_root = installer.detect_steam_root() if installer else None
+                sls_dir = installer.detect_sls_dir() if installer else None
+                return {"ok": True,
+                        "items": sff_library.list_all_installed(steam_root, sls_dir)}
+            result = await asyncio.to_thread(_scan)
+            return _json_safe(result)
+        except Exception as exc:
+            decky.logger.exception("list_all_games failed")
+            return {"ok": False, "message": str(exc), "items": []}
+
+    async def register_game(self, app_id: str, pin: bool = True) -> dict:
+        """登记库里已有的游戏（补授权 + 库登记 + 可选版本锁）。"""
+        try:
+            if register is None:
+                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
+            report = await asyncio.to_thread(
+                register.register_game, str(app_id).strip(), None, None,
+                bool(pin))
+            return {"ok": True, "report": report.describe(),
+                    "warnings": report.warnings}
+        except Exception as exc:
+            decky.logger.exception("register_game failed")
+            return {"ok": False, "message": str(exc)}
+
+    async def unregister_game(self, app_id: str) -> dict:
+        """撤销登记（移除授权与版本锁，文件/ACF 保留）。"""
+        try:
+            if register is None:
+                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
+            report = await asyncio.to_thread(
+                register.unregister_game, str(app_id).strip())
+            return {"ok": True, "report": report.describe()}
+        except Exception as exc:
+            decky.logger.exception("unregister_game failed")
+            return {"ok": False, "message": str(exc)}
+
+    async def pin_manifests(self, app_id: str, pinned: bool = True) -> dict:
+        """固定（true）/解除（false）版本锁。固定会清残留 manifest。"""
+        try:
+            if register is None:
+                return {"ok": False, "message": "引擎未加载：" + _ENGINE_ERROR}
+            normalized = str(app_id).strip()
+            if pinned:
+                report = await asyncio.to_thread(
+                    register.pin_manifests, normalized)
+                return {"ok": True, "report": report.describe(),
+                        "warnings": report.warnings}
+            report = await asyncio.to_thread(
+                register.unpin_manifests, normalized)
+            return {"ok": True, "report": report.describe()}
+        except Exception as exc:
+            decky.logger.exception("pin_manifests failed")
+            return {"ok": False, "message": str(exc)}
 
 
 # decky 后端导出

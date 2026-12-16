@@ -85,6 +85,38 @@ export const getEnvironment = callable<[], EnvironmentResult>("get_environment")
 export const probeCdn = callable<
   [], { ok: boolean; host: string; probing?: boolean; message?: string }
 >("probe_cdn");
+
+// 全库扫描 / 登记 / 版本固定
+export interface AllGameItem {
+  appid: string;
+  name: string;
+  installdir: string;
+  library_index: number | null;
+  size_on_disk: number;
+  files_present: boolean;
+  authorized: boolean;
+  buildid: string;
+}
+
+export interface RegisterResult {
+  ok: boolean;
+  message?: string;
+  report?: string[];
+  warnings?: string[];
+}
+
+export const listAllGames = callable<
+  [], { ok: boolean; message?: string; items?: AllGameItem[] }
+>("list_all_games");
+export const registerGame = callable<
+  [appId: string, pin: boolean], RegisterResult
+>("register_game");
+export const unregisterGame = callable<
+  [appId: string], RegisterResult
+>("unregister_game");
+export const pinManifests = callable<
+  [appId: string, pinned: boolean], RegisterResult
+>("pin_manifests");
 export const getJobs = callable<[], JobsResponse>("get_jobs");
 export const searchGames = callable<
   [query: string, lang: string], SearchGamesResponse

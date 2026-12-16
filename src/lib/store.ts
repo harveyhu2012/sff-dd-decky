@@ -89,6 +89,13 @@ export function useInstalled(): [InstalledGame[], () => void, string] {
   return [value?.items ?? [], refresh, error];
 }
 
+// 通用轮询（列表页用：数据 + 刷新 + loading + 错误文本）
+export function usePollingAny<T>(fn: () => Promise<T>, intervalMs = 15000):
+  [T | null, () => void, boolean, string] {
+  const [value, refresh, loading, error] = usePolling<T>(fn, intervalMs);
+  return [value, refresh, loading, error];
+}
+
 export async function cancelJobById(jobId: string): Promise<boolean> {
   try {
     const r = await cancelJob(jobId);
