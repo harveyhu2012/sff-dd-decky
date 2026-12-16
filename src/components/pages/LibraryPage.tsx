@@ -95,6 +95,7 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
 }
 
 function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) {
+  const orphan = game.installed === false; // AdditionalApps 孤儿登记（无 ACF）
   return (
     <DialogButton
       className="mdl-btn mdl-row"
@@ -107,10 +108,13 @@ function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) 
           {game.name || game.appid}
         </div>
         <Row style={{ flexWrap: "wrap", gap: 4 }}>
+          {orphan ? <ToneTag tone="queued" label="未安装" /> : null}
           <ToneTag tone={game.authorized ? "files_ok" : "cancelled"}
             label={game.authorized ? "已授权" : "无授权"} />
-          <ToneTag tone={game.files_present ? "files_ok" : "files_missing"}
-            label={game.files_present ? "文件完好" : "文件缺失"} />
+          {!orphan ? (
+            <ToneTag tone={game.files_present ? "files_ok" : "files_missing"}
+              label={game.files_present ? "文件完好" : "文件缺失"} />
+          ) : null}
           {game.size_on_disk > 0 ? <Tag>{formatBytes(game.size_on_disk)}</Tag> : null}
         </Row>
         <Muted style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>

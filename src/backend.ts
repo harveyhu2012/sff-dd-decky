@@ -96,6 +96,7 @@ export interface AllGameItem {
   files_present: boolean;
   authorized: boolean;
   buildid: string;
+  installed?: boolean; // false = AdditionalApps 孤儿登记（无 ACF）
 }
 
 export interface RegisterResult {
