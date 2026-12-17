@@ -135,3 +135,20 @@ export const cancelJob = callable<
   [jobId: string], { ok: boolean }
 >("cancel_job");
 export const listInstalled = callable<[], InstalledResponse>("list_installed");
+
+// 中断任务（上次未完成，可断点续传）
+export interface InterruptedJob {
+  id: string;
+  kind: string;
+  appid: string;
+  name: string;
+  bytesDone: number;
+  bytesTotal: number;
+  startedAt: number;
+}
+export const getInterrupted = callable<
+  [], { ok: boolean; message?: string; items?: InterruptedJob[] }
+>("get_interrupted");
+export const dismissInterrupted = callable<
+  [], { ok: boolean; message?: string }
+>("dismiss_interrupted");

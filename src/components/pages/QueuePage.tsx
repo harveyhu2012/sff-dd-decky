@@ -1,9 +1,13 @@
 import { DialogButton, Menu, MenuItem, showContextMenu } from "@decky/ui";
-import { FaGamepad, FaListUl } from "react-icons/fa";
-import { startInstall } from "../../backend";
+import { FaGamepad, FaListUl, FaRedo } from "react-icons/fa";
+import { useEffect, useState } from "react";
+import {
+  dismissInterrupted, getInterrupted, startInstall,
+} from "../../backend";
+import type { InterruptedJob } from "../../backend";
 import type { JobSnapshot } from "../../lib/types";
 import { cancelJobById, formatBytes, useJobs } from "../../lib/store";
-import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
+import { ActionButton, Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
 
 // SFF: 方案 B——队列行 A 键打开菜单（取消/重试入菜单），
@@ -73,9 +77,53 @@ function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
   );
 }
 
+// 中断任务提示条：上次未完成的安装，一键继续（断点续传）
+function InterruptedBar({ onDismiss }: { onDismiss: () => void }) {
+  const [items, setItems] = useState<InterruptedJob[]>([]);
+  useEffect(() => {
+    getInterrupted().then((r) => {
+      if (r.ok && r.items) setItems(r.items);
+    }).catch(() => undefined);
+  }, []);
+
+  if (!items.length) return null;
+  const first = items[0];
+  const resume = async () => {
+    for (const it of items) {
+      await startInstall(it.appid, it.name);
+    }
+    onDismiss();
+  };
+  const ignore = async () => {
+    await dismissInterrupted();
+    onDismiss();
+  };
+
+  return (
+    <Column style={{
+      background: "rgba(240,166,58,0.12)", border: "1px solid rgba(240,166,58,0.4)",
+      borderRadius: 6, padding: 10, gap: 8,
+    }}>
+      <Row>
+        <Muted style={{ flex: 1 }}>
+          上次有 {items.length} 个未完成的任务（{first.name || "AppID " + first.appid}
+          {items.length > 1 ? " 等" : ""}）。已下载的进度已保留，继续即从断点续传。
+        </Muted>
+      </Row>
+      <Row style={{ gap: 6 }}>
+        <ActionButton variant="primary" onClick={() => void resume()}>
+          <FaRedo /> 继续
+        </ActionButton>
+        <ActionButton onClick={() => void ignore()}>忽略</ActionButton>
+      </Row>
+    </Column>
+  );
+}
+
 export function QueuePage() {
   const [jobs, , rpcError] = useJobs();
   const visible = [...jobs].reverse(); // 最近的在前
+  const [interruptedGone, setInterruptedGone] = useState(false);
 
   return (
     <div style={{ padding: "4px 20px" }}>
@@ -83,6 +131,9 @@ export function QueuePage() {
       <SectionTitle aside={visible.length ? <Muted>{visible.length} 条记录</Muted> : undefined}>
         任务队列
       </SectionTitle>
+      {!interruptedGone && !rpcError ? (
+        <InterruptedBar onDismiss={() => setInterruptedGone(true)} />
+      ) : null}
       {rpcError && visible.length === 0 ? (
         <EmptyState icon={<FaListUl />} title="后端通信失败" body={rpcError} />
       ) : visible.length === 0 ? (

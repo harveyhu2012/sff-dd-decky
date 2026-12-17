@@ -90,13 +90,18 @@ class TestJobManager(unittest.TestCase):
         self.assertTrue(started.wait(5.0), "工作线程未启动")
         self.assertTrue(mgr._busy(), "任务已开始但 _busy 为 False")
 
-        job_b, err_b = mgr.submit("install", "2", target=lambda j: None)
-        self.assertIsNone(job_b)
-        self.assertEqual(err_b, "busy")
+        # 排队语义（2026-12-17）：第二个任务不再被拒绝，进等待队列
+        job_b, err_b = mgr.submit("install", "2", target=lambda j: j.finish_ok())
+        self.assertIsNone(err_b)
+        self.assertIsNotNone(job_b)
+        self.assertEqual(job_b.status, "queued")
 
         job_a.cancel()
         release.set()
         self.assertTrue(self._wait_finished(mgr, job_a), "任务未在时限内结束")
+        # 接力的 job_b 也应自动跑到完成
+        self.assertTrue(self._wait_finished(mgr, job_b), "排队任务未被接力执行")
+        self.assertEqual(job_b.status, "done")
         self.assertFalse(mgr._busy(), "任务已结束但 _busy 仍为 True")
 
     def test_target_exception_marks_failed(self):

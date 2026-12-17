@@ -1,19 +1,23 @@
 # -*- coding: utf-8 -*-
-"""长任务管理（安装 / 卸载 / 清理）。
+"""长任务管理（安装 / 卸载 / 清理）+ 中断持久化。
 
 设计来源：plans/sff-dd-decky-换壳计划.md §3.2，以及
 sff-droiddeck/docs/FlSteamLua借鉴分析.md 第三节的 TaskCenter 模型。
 
 职责：
   * 在工作线程中跑长任务（下载安装 GB 级内容），绝不阻塞 Decky 的 asyncio 事件循环；
+  * **串行队列**：submit 时若有任务在跑，新任务排队（queued），
+    当前任务结束后自动接力（实机需求：点多个游戏自动排队）；
   * Job 持有进度快照（阶段 / 字节 / 状态 / 日志环形限长），前端按 1s 轮询；
   * 取消用 threading.Event，任务循环内每步检查；
-  * 进度来源是 sff_dd.pipeline 的 format_event 事件字典 / 文本行，
-    本模块只做消费与汇聚，不改 sff_dd 任何逻辑。
+  * **中断持久化**：任务提交与状态变化写 JSON；进程重启后 main.py 读取，
+    把未完成任务标记为 interrupted 供前端显示「继续」（断点续传兜底）。
 
 约束：纯标准库；线程内不得直接触碰任何 UI。
 """
 
+import json
+import os
 import threading
 import time
 import traceback
@@ -116,10 +120,11 @@ class Job(object):
 
 
 class JobManager(object):
-    """Job 容器 + 工作线程调度。
+    """Job 容器 + 串行队列调度。
 
-    并发策略：GB 级安装任务同一时刻只跑一个（安装互斥），
-    卸载/清理与安装互斥（都要动 Steam 目录）。串行队列即可满足。
+    并发策略：GB 级任务同一时刻只跑一个；submit 时若有任务在跑，
+    新任务进 **等待队列**（status=queued），当前任务结束的 finally
+    里自动出队下一个——点多个游戏即自动排队（实机需求 2026-12-17）。
     """
 
     def __init__(self):
@@ -129,6 +134,9 @@ class JobManager(object):
         self._lock = threading.Lock()
         self._worker = None       # 当前工作线程
         self._current = None      # 当前 Job
+        self._queue = []          # 等待队列（Job 对象，FIFO）
+        self._targets = {}        # job_id -> target（排队任务的目标函数）
+        self._on_events = {}      # job_id -> on_event 回调
 
     # ------------------------------------------------------------------
     def _busy(self):
@@ -147,13 +155,20 @@ class JobManager(object):
         if target is None:
             return None, "no_target"
         with self._lock:
-            if self._busy():
-                return None, "busy"
             self._seq += 1
             job = Job("{}-{}".format(kind, self._seq), kind, appid, name)
             self._jobs[job.id] = job
             self._order.append(job.id)
+            self._targets[job.id] = target
+            self._on_events[job.id] = on_event
+            if self._busy():
+                # 有任务在跑：进等待队列（queued），结束后自动接力
+                self._queue.append(job)
+                job.log("[排队] 前面还有任务，等待执行")
+                self._persist_write()
+                return job, None
             self._current = job
+            self._persist_write()
 
         def _run():
             try:
@@ -188,12 +203,71 @@ class JobManager(object):
                     except Exception:
                         pass
                 with self._lock:
-                    if self._current is job:
-                        self._current = None
+                    self._persist_write()
+                self._finish_and_relay(job)
 
         self._worker = threading.Thread(target=_run, name="sff-dd-" + kind, daemon=True)
         self._worker.start()
         return job, None
+
+    def _finish_and_relay(self, job):
+        """任务收尾：清 current，出队下一个排队任务接力启动。"""
+        next_job = None
+        next_target = None
+        next_on_event = None
+        with self._lock:
+            if self._current is job:
+                self._current = None
+            while self._queue:
+                cand = self._queue.pop(0)
+                if cand.cancelled:
+                    # 排队期间被取消的：归档并继续出队
+                    cand.finish_cancelled()
+                    continue
+                next_job = cand
+                next_target = self._targets.pop(next_job.id, None)
+                next_on_event = self._on_events.pop(next_job.id, None)
+                self._current = next_job
+                break
+        if next_job is None or next_target is None:
+            return
+
+        def _run_queued():
+            try:
+                next_job.status = "running"
+                if next_on_event:
+                    try:
+                        next_on_event(next_job, "started")
+                    except Exception:
+                        pass
+                next_target(next_job)
+                if next_job.cancelled:
+                    next_job.finish_cancelled()
+                elif next_job.status == "running":
+                    next_job.finish_ok()
+            except Exception as exc:
+                if next_job.cancelled:
+                    next_job.finish_cancelled()
+                else:
+                    next_job.log(traceback.format_exc(-3))
+                    next_job.finish_error(str(exc))
+            except BaseException as exc:
+                next_job.finish_cancelled()
+                if not isinstance(exc, KeyboardInterrupt):
+                    next_job.log("异常退出：{!r}".format(exc))
+            finally:
+                if next_on_event:
+                    try:
+                        next_on_event(next_job, "finished")
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._persist_write()
+                self._finish_and_relay(next_job)
+
+        threading.Thread(target=_run_queued,
+                         name="sff-dd-relay-" + next_job.kind,
+                         daemon=True).start()
 
     # ------------------------------------------------------------------
     def cancel(self, job_id):
@@ -201,6 +275,13 @@ class JobManager(object):
         if job is None:
             return False
         job.cancel()
+        # 排队中的任务立即归档（不占队列位）
+        with self._lock:
+            if job in self._queue and job.status == "queued":
+                self._queue.remove(job)
+                self._targets.pop(job.id, None)
+                self._on_events.pop(job.id, None)
+                job.finish_cancelled()
         return True
 
     def get(self, job_id):
@@ -225,6 +306,69 @@ class JobManager(object):
                 job = self._jobs.get(jid)
                 if job is not None and job.finished_at:
                     self._jobs.pop(jid, None)
+
+    # ------------------------------------------------------------------
+    # 中断持久化
+    # ------------------------------------------------------------------
+    def set_persist_dir(self, path):
+        """设置持久化目录（main.py _main 时调用一次）。"""
+        self._persist_dir = path
+        if path:
+            os.makedirs(path, exist_ok=True)
+
+    def _persist_write(self):
+        """把未完成任务列表原子落盘（调用方需持有 self._lock）。"""
+        persist_dir = getattr(self, "_persist_dir", "")
+        if not persist_dir:
+            return
+        entries = []
+        for jid in self._order:
+            job = self._jobs.get(jid)
+            if job is not None and job.status in ("running", "queued"):
+                entries.append({
+                    "id": job.id, "kind": job.kind, "appid": job.appid,
+                    "name": job.name, "bytesDone": job.bytes_done,
+                    "bytesTotal": job.bytes_total, "startedAt": job.started_at,
+                })
+        path = os.path.join(persist_dir, "jobs.json")
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"jobs": entries}, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def load_interrupted(self):
+        """读取上次未完成的任务列表（main.py 启动时调用一次）。"""
+        persist_dir = getattr(self, "_persist_dir", "")
+        if not persist_dir:
+            return []
+        path = os.path.join(persist_dir, "jobs.json")
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            out = []
+            for e in data.get("jobs") or []:
+                if isinstance(e, dict) and str(e.get("appid", "")).isdigit():
+                    out.append(e)
+            return out
+        except Exception:
+            return []
+
+    def clear_interrupted(self):
+        """清空持久化文件（用户重新提交/忽略后调用）。"""
+        persist_dir = getattr(self, "_persist_dir", "")
+        if not persist_dir:
+            return
+        path = os.path.join(persist_dir, "jobs.json")
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 # 模块级单例：Decky 后端 main.py 直接 import 使用

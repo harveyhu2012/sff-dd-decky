@@ -471,6 +471,13 @@ class Plugin:
     async def _main(self):
         """Decky 生命周期：插件加载完成、开始接收 RPC 之前调用（模板必需）。"""
         os.makedirs(_work_dir(), exist_ok=True)
+        # 中断任务持久化目录
+        job_manager.job_manager.set_persist_dir(
+            os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "jobs"))
+        interrupted = job_manager.job_manager.load_interrupted()
+        if interrupted:
+            decky.logger.info("发现 %d 个上次未完成的任务（可在队列页继续）",
+                              len(interrupted))
         if _ENGINE_ERROR:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
@@ -495,6 +502,22 @@ class Plugin:
         except Exception as exc:
             decky.logger.exception("get_jobs failed")
             return {"ok": False, "message": str(exc), "jobs": []}
+
+    async def get_interrupted(self) -> dict:
+        """上次未完成的任务列表（供队列页显示「继续」）。"""
+        try:
+            return {"ok": True,
+                    "items": job_manager.job_manager.load_interrupted()}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc), "items": []}
+
+    async def dismiss_interrupted(self) -> dict:
+        """忽略中断任务（清空持久化文件）。"""
+        try:
+            job_manager.job_manager.clear_interrupted()
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
 
     # ---------------- 搜索与元数据 ----------------
     async def search_games(self, query: str, lang: str = "schinese") -> dict:
