@@ -77,13 +77,21 @@ function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
   );
 }
 
-// 中断任务提示条：上次未完成的安装，一键继续（断点续传）
-function InterruptedBar({ onDismiss }: { onDismiss: () => void }) {
+// 中断任务提示条：上次未完成的安装，一键继续（断点续传）。
+// activeAppIds：当前内存中仍在跑/排队的 appid——同一 appid 的正
+// 在下载任务不算「中断」（重进插件页面误报的实机修复 2026-12-18）。
+function InterruptedBar({ onDismiss, activeAppIds }: {
+  onDismiss: () => void; activeAppIds: Set<string>;
+}) {
   const [items, setItems] = useState<InterruptedJob[]>([]);
   useEffect(() => {
     getInterrupted().then((r) => {
-      if (r.ok && r.items) setItems(r.items);
+      if (r.ok && r.items) {
+        setItems(r.items.filter((it) => !activeAppIds.has(String(it.appid))));
+      }
     }).catch(() => undefined);
+    // 只在挂载时拉一次；activeAppIds 由父组件每轮轮询更新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   if (!items.length) return null;
@@ -124,6 +132,10 @@ export function QueuePage() {
   const [jobs, , rpcError] = useJobs();
   const visible = [...jobs].reverse(); // 最近的在前
   const [interruptedGone, setInterruptedGone] = useState(false);
+  // 当前活跃任务的 appid 集合（running/queued）——防误报中断条
+  const activeAppIds = new Set(
+    jobs.filter((j) => j.status === "running" || j.status === "queued")
+        .map((j) => String(j.appId)));
 
   return (
     <div style={{ padding: "4px 20px" }}>
@@ -131,8 +143,8 @@ export function QueuePage() {
       <SectionTitle aside={visible.length ? <Muted>{visible.length} 条记录</Muted> : undefined}>
         任务队列
       </SectionTitle>
-      {!interruptedGone && !rpcError ? (
-        <InterruptedBar onDismiss={() => setInterruptedGone(true)} />
+      {!interruptedGone && !rpcError && activeAppIds.size === 0 ? (
+        <InterruptedBar onDismiss={() => setInterruptedGone(true)} activeAppIds={activeAppIds} />
       ) : null}
       {rpcError && visible.length === 0 ? (
         <EmptyState icon={<FaListUl />} title="后端通信失败" body={rpcError} />

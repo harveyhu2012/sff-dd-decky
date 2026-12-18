@@ -144,6 +144,31 @@ class TestJobManager(unittest.TestCase):
         mgr = JobManager()
         self.assertFalse(mgr.cancel("nope"))
 
+    def test_active_appids_excludes_finished(self):
+        """active_appids 只含 running/queued，不含已结束任务。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            job.finish_ok()
+
+        job_a, _ = mgr.submit("install", "100", target=blocker)
+        self.assertTrue(started.wait(5.0))
+        # 排队中的第二任务
+        job_b, _ = mgr.submit("install", "200", target=lambda j: j.finish_ok())
+        act = mgr.active_appids()
+        self.assertIn("100", act)   # running
+        self.assertIn("200", act)   # queued
+        job_a.cancel()
+        release.set()
+        self.assertTrue(self._wait_finished(mgr, job_a))
+        self.assertTrue(self._wait_finished(mgr, job_b))
+        # 都结束后不再活跃
+        self.assertEqual(mgr.active_appids(), set())
+
 
 if __name__ == "__main__":
     unittest.main()

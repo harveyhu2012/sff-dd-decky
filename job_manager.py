@@ -287,6 +287,21 @@ class JobManager(object):
     def get(self, job_id):
         return self._jobs.get(str(job_id))
 
+    def active_appids(self):
+        """当前内存中活跃（running/queued）任务的 appid 集合。
+
+        供 get_interrupted 过滤持久化文件用：jobs.json 里既有上次进程
+        遗留的中断条目，也有本进程正在跑的任务——后者不算「中断」。
+        """
+        with self._lock:
+            out = set()
+            for job in self._jobs.values():
+                if job.status in ("running", "queued"):
+                    out.add(str(job.appid))
+            for job in self._queue:
+                out.add(str(job.appid))
+            return out
+
     def snapshot_all(self, limit=30):
         """返回最近任务快照（旧在前），最多 limit 条。"""
         with self._lock:

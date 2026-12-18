@@ -504,10 +504,19 @@ class Plugin:
             return {"ok": False, "message": str(exc), "jobs": []}
 
     async def get_interrupted(self) -> dict:
-        """上次未完成的任务列表（供队列页显示「继续」）。"""
+        """上次未完成的任务列表（供队列页显示「继续」）。
+
+        过滤掉本进程内存中仍活跃（running/queued）的任务——jobs.json
+        里同时存着它们（持久化设计如此），但正在跑的不能算「中断」，
+        否则重进插件页面就会误报「恢复队列」（实机反馈 2026-12-18）。
+        """
         try:
-            return {"ok": True,
-                    "items": job_manager.job_manager.load_interrupted()}
+            active = job_manager.job_manager.active_appids()
+            items = [
+                e for e in job_manager.job_manager.load_interrupted()
+                if str(e.get("appid", "")) not in active
+            ]
+            return {"ok": True, "items": items}
         except Exception as exc:
             return {"ok": False, "message": str(exc), "items": []}
 
