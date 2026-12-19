@@ -20,9 +20,9 @@ import type { AllGameItem } from "./backend";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261219-145753-6245";
+const BUILD_ID = "20261219-150130-8582";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "0.1.7";
+const VERSION = "0.1.8";
 
 const PAGES: PageTab[] = ["downloader", "queue", "library", "settings"];
 
@@ -157,7 +157,8 @@ function QuickAccessContent() {
 
   if (!appId) {
     return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
+      <Focusable flow-children="column" style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
+        <UiStyles />
         <ActionButton variant="primary" onClick={() => openTab("downloader")}>
           <FaGamepad /> <span style={{ flex: 1 }}>进入获取游戏</span>
         </ActionButton>
@@ -196,7 +197,8 @@ function QuickAccessContent() {
   };
 
   return (
-    <Focusable style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
+    <Focusable flow-children="column" style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
+      <UiStyles />
       <GameArt appId={appId} name={title} style={{ borderRadius: 10 }}>
         <div style={{
           position: "absolute", inset: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end",
