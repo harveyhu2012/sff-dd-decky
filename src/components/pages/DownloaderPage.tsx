@@ -1,11 +1,11 @@
 import { DialogButton, Focusable, TextField } from "@decky/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { FaDownload, FaFileCode, FaGamepad, FaSearch, FaSyncAlt } from "react-icons/fa";
-import { importLua, previewLua, searchGames, startInstall } from "../../backend";
-import type { LuaPreviewResponse } from "../../backend";
+import { importLua, listLuaFiles, previewLua, searchGames, startInstall } from "../../backend";
+import type { LuaFileItem, LuaPreviewResponse } from "../../backend";
 import { openTab } from "../../nav";
 import type { GameSearchResult } from "../../lib/types";
-import { ActionButton, EmptyState, Muted, Row, SectionTitle, Tag, UiStyles } from "../ui/primitives";
+import { ActionButton, Chip, EmptyState, Muted, Row, SectionTitle, Tag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
 
 // SFF: 获取游戏页——原版卡片网格观感（封面 + 标题 scrim + 悬停放大）。
@@ -45,6 +45,10 @@ export function DownloaderPage() {
   const [luaBusy, setLuaBusy] = useState(false);
   const [luaMessage, setLuaMessage] = useState("");
   const [luaPreview, setLuaPreview] = useState<LuaPreviewResponse | null>(null);
+  const [luaFiles, setLuaFiles] = useState<LuaFileItem[]>([]);
+  const [luaScanBusy, setLuaScanBusy] = useState(false);
+  const [luaScanMsg, setLuaScanMsg] = useState("");
+  const [luaSelected, setLuaSelected] = useState("");
 
   const doSearch = async () => {
     const q = query.trim();
@@ -87,13 +91,50 @@ export function DownloaderPage() {
     }
   };
 
-  const doPreviewLua = async () => {
+  const doScanLua = async () => {
+    if (luaScanBusy) return;
+    setLuaScanBusy(true);
+    setLuaScanMsg("");
+    try {
+      const resp = await listLuaFiles();
+      if (!resp.ok) {
+        setLuaFiles([]);
+        setLuaScanMsg("扫描失败：" + (resp.message ?? "未知错误"));
+        return;
+      }
+      const files = resp.files ?? [];
+      setLuaFiles(files);
+      if (!files.length) {
+        setLuaScanMsg("下载目录里没找到 .lua 文件（已查：" + ((resp.dirs ?? []).join("、") || "无可用目录") + "）");
+      }
+    } catch (err) {
+      setLuaFiles([]);
+      setLuaScanMsg("扫描失败：" + String(err));
+    } finally {
+      setLuaScanBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (luaOpen) void doScanLua();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [luaOpen]);
+
+  const doPreviewLua = async (pathOverride?: string) => {
     if (luaBusy) return;
+    // 点选文件时用文件、忽略文本框里可能残留的粘贴内容
+    const useText = pathOverride !== undefined ? "" : luaText;
+    const usePath = (pathOverride !== undefined ? pathOverride : luaPath).trim();
+    if (pathOverride !== undefined) {
+      setLuaText("");
+      setLuaPath(pathOverride);
+      setLuaSelected(pathOverride);
+    }
     setLuaBusy(true);
     setLuaMessage("");
     setLuaPreview(null);
     try {
-      const resp = await previewLua(luaText, luaPath.trim());
+      const resp = await previewLua(useText, usePath);
       if (!resp.ok) {
         setLuaMessage("解析失败：" + (resp.message ?? "未知错误"));
         return;
@@ -170,11 +211,30 @@ export function DownloaderPage() {
             这里只提取 depot key 存进用户库、把 setManifestid 当作版本固定，然后照常下载。
           </Muted>
           <Row style={{ width: "100%" }}>
+            <ActionButton onClick={() => void doScanLua()} disabled={luaScanBusy}>
+              {luaScanBusy ? <FaSyncAlt className="mdl-spin" /> : <FaSearch />} 扫描下载目录
+            </ActionButton>
+            {luaFiles.length > 0 ? <Muted>找到 {luaFiles.length} 个 .lua（点文件名直接解析）</Muted> : null}
+          </Row>
+          {luaScanMsg ? <Muted style={{ color: "#f5a623" }}>{luaScanMsg}</Muted> : null}
+          {luaFiles.length > 0 ? (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {luaFiles.map((f) => (
+                <Chip
+                  key={f.path}
+                  label={f.name + (f.appid ? " · " + f.appid : "")}
+                  selected={luaSelected === f.path}
+                  onClick={() => void doPreviewLua(f.path)}
+                />
+              ))}
+            </div>
+          ) : null}
+          <Row style={{ width: "100%" }}>
             <Focusable style={{ flex: 1 }}>
               <TextField
-                placeholder="设备上的 lua 文件路径，如 /sdcard/Download/1234560.lua"
+                placeholder="或手动填路径，如 /sdcard/Download/1234560.lua"
                 value={luaPath}
-                onChange={(e) => setLuaPath(e.target.value)}
+                onChange={(e) => { setLuaPath(e.target.value); setLuaSelected(""); }}
               />
             </Focusable>
             <ActionButton onClick={() => void doPreviewLua()} disabled={luaBusy}>
@@ -218,11 +278,15 @@ export function DownloaderPage() {
           ) : null}
           {luaMessage ? <Muted style={{ color: "#f5a623" }}>{luaMessage}</Muted> : null}
           <Row>
-            <ActionButton onClick={() => void doImportLua()} variant="primary" disabled={luaBusy}>
+            <ActionButton
+              onClick={() => void doImportLua()}
+              variant="primary"
+              disabled={luaBusy || (!luaText.trim() && !luaPath.trim())}
+            >
               <FaDownload /> 导入并下载
             </ActionButton>
             <ActionButton
-              onClick={() => { setLuaText(""); setLuaPath(""); setLuaPreview(null); setLuaMessage(""); }}
+              onClick={() => { setLuaText(""); setLuaPath(""); setLuaPreview(null); setLuaMessage(""); setLuaSelected(""); }}
               disabled={luaBusy}
             >
               清空

@@ -196,6 +196,23 @@ export interface LuaImportResponse {
   warnings?: string[];
 }
 
+// 自动扫描下载目录里的 .lua 文件（避免手输路径）
+export interface LuaFileItem {
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  appid: string;
+}
+
+export interface LuaFileListResponse {
+  ok: boolean;
+  message?: string;
+  dirs?: string[];
+  files?: LuaFileItem[];
+}
+
+export const listLuaFiles = callable<[], LuaFileListResponse>("list_lua_files");
 export const previewLua = callable<
   [text: string, path: string], LuaPreviewResponse
 >("preview_lua");

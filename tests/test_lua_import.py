@@ -5,6 +5,7 @@ stub decky 模块，不需要 Decky 环境；lua 解析直接用 sff-droiddeck �
 """
 
 import asyncio
+import os
 import sys
 import tempfile
 import types
@@ -125,6 +126,55 @@ class UserKeysTest(unittest.TestCase):
             self.assertEqual(name2, "1234560.lua")
         with self.assertRaises(ValueError):
             main.read_lua_source("", "")
+
+
+class LuaScanTest(unittest.TestCase):
+    """扫描下载目录里的 .lua 文件（列表/排序/深度/跳过不存在目录）。"""
+
+    def test_scan_finds_lua_and_sorts_by_mtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sub").mkdir()
+            old = root / "sample.lua"
+            old.write_text("addappid(1)\n", encoding="utf-8")
+            new = root / "sub" / "4150720.lua"
+            new.write_text("addappid(4150720)\n", encoding="utf-8")
+            (root / "readme.txt").write_text("x", encoding="utf-8")
+            os.utime(old, (1000000000, 1000000000))
+            os.utime(new, (2000000000, 2000000000))
+            result = main.find_lua_files(dirs=[td])
+            self.assertEqual(result["dirs"], [td])
+            names = [f["name"] for f in result["files"]]
+            self.assertEqual(names, ["4150720.lua", "sample.lua"])
+            self.assertEqual(result["files"][0]["appid"], "4150720")
+            self.assertEqual(result["files"][1]["appid"], "")
+            self.assertTrue(result["files"][0]["path"].endswith("4150720.lua"))
+            self.assertGreater(result["files"][0]["size"], 0)
+
+    def test_scan_skips_missing_dirs(self):
+        result = main.find_lua_files(dirs=["/no/such/dir-xyz"])
+        self.assertEqual(result["files"], [])
+        self.assertEqual(result["dirs"], [])
+
+    def test_scan_depth_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            deep = Path(td) / "a" / "b" / "c"
+            deep.mkdir(parents=True)
+            (deep / "deep.lua").write_text("addappid(1)\n", encoding="utf-8")
+            (Path(td) / "top.lua").write_text("addappid(2)\n", encoding="utf-8")
+            names = [f["name"] for f in main.find_lua_files(dirs=[td])["files"]]
+            self.assertIn("top.lua", names)
+            self.assertNotIn("deep.lua", names)
+
+    def test_list_lua_files_rpc(self):
+        fake = {"dirs": ["/d"], "files": [
+            {"path": "/d/1.lua", "name": "1.lua", "size": 11, "mtime": 5,
+             "appid": "1"}]}
+        with mock.patch.object(main, "find_lua_files", return_value=fake):
+            resp = asyncio.run(main.Plugin().list_lua_files())
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["files"][0]["name"], "1.lua")
+        self.assertEqual(resp["dirs"], ["/d"])
 
 
 class LuaRpcTest(unittest.TestCase):

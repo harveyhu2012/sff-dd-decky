@@ -360,6 +360,74 @@ def read_lua_source(text="", path=""):
         return f.read(), os.path.basename(path)
 
 
+# 自动扫描 lua 的候选目录（Android 常见下载目录；不存在/无权限会跳过）
+LUA_SCAN_DIRS = (
+    "/sdcard/Download",
+    "/sdcard/Downloads",
+    "/storage/emulated/0/Download",
+    "/storage/emulated/0/Downloads",
+)
+LUA_SCAN_MAX = 50
+LUA_SCAN_DEPTH = 2  # 目录层级（含 Download 下一层子目录）
+
+
+def _candidate_lua_dirs(dirs=None):
+    """候选扫描目录：显式传入 → 默认列表 + HOME/Download + EXTERNAL_STORAGE/Download。"""
+    if dirs:
+        return [str(d) for d in dirs]
+    out = list(LUA_SCAN_DIRS)
+    for extra in (os.path.join(HOME, "Download"),
+                  os.path.join(os.environ.get("EXTERNAL_STORAGE", "").strip()
+                               or "/nonexistent", "Download")):
+        if extra and extra not in out:
+            out.append(extra)
+    return out
+
+
+def find_lua_files(dirs=None, limit=LUA_SCAN_MAX):
+    """扫描候选目录里的 .lua 文件（按修改时间倒序，最多 ``limit`` 条）。
+
+    返回 ``{"dirs": [...存在并被扫描的目录...], "files": [{path, name, size,
+    mtime, appid}]}``；``appid`` 只在文件名是纯数字（``<appid>.lua``）时有值。
+    """
+    found = []
+    seen = set()
+    used_dirs = []
+    for base in _candidate_lua_dirs(dirs):
+        base = str(base or "").strip()
+        if not base or not os.path.isdir(base):
+            continue
+        used_dirs.append(base)
+        for root, dirnames, filenames in os.walk(base):
+            rel = os.path.relpath(root, base)
+            depth = 0 if rel in (".", "") else rel.count(os.sep) + 1
+            if depth >= LUA_SCAN_DEPTH:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in filenames:
+                if not name.lower().endswith(".lua"):
+                    continue
+                path = os.path.join(root, name)
+                if path in seen:
+                    continue
+                seen.add(path)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                stem = name[:-4]
+                found.append({
+                    "path": path,
+                    "name": name,
+                    "size": st.st_size,
+                    "mtime": int(st.st_mtime),
+                    "appid": stem if stem.isdigit() else "",
+                })
+    found.sort(key=lambda item: item["mtime"], reverse=True)
+    return {"dirs": used_dirs, "files": found[:max(1, int(limit))]}
+
+
 # ---------------------------------------------------------------------------
 # steamcmd AppInfo 查询（保留自上游，公开 depot 收集部分）
 # ---------------------------------------------------------------------------
@@ -879,6 +947,17 @@ class Plugin:
         return await asyncio.to_thread(get_steam_manifest_ids, str(app_id))
 
     # ---------------- 论坛 lua 导入（补 key / 固定版本） ----------------
+    async def list_lua_files(self, dirs: list = None) -> dict:
+        """扫描下载目录里的 .lua 文件（按修改时间倒序，最多 50 条）。"""
+        try:
+            result = await asyncio.to_thread(find_lua_files, dirs)
+            return _json_safe({"ok": True,
+                               "dirs": result.get("dirs") or [],
+                               "files": result.get("files") or []})
+        except Exception as exc:
+            decky.logger.exception("list_lua_files failed")
+            return {"ok": False, "message": str(exc), "dirs": [], "files": []}
+
     async def preview_lua(self, text: str = "", path: str = "") -> dict:
         """解析 lua（只读）：返回 appid、depot key / gid 摘要与新 key 数。"""
         if not _ensure_engine():
