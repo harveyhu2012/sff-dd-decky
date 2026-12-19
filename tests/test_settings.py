@@ -68,6 +68,21 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(
             main.resolve_cdn_host({"cdnHost": "example.com"}), "example.com")
 
+    def test_resolve_workers_auto_and_manual(self):
+        """workers：缺失/0/非法→自动；1..16→手动值。"""
+        self.assertEqual(main.resolve_workers({}, 12), 12)
+        self.assertEqual(main.resolve_workers({"workers": 0}, 12), 12)
+        self.assertEqual(main.resolve_workers({"workers": 8}, 12), 8)
+        self.assertEqual(main.resolve_workers({"workers": 16}, 12), 16)
+        self.assertEqual(main.resolve_workers({"workers": 99}, 12), 12)
+        self.assertEqual(main.resolve_workers({"workers": "abc"}, 12), 12)
+        self.assertEqual(main.workers_setting({"workers": 4}), 4)
+        self.assertEqual(main.workers_setting({"workers": 0}), 0)
+        self.assertEqual(main.workers_setting({}), 0)
+        self.assertEqual(main.WORKERS_CHOICES, (4, 8, 12, 16))
+        self.assertEqual(main.AUTO_WORKERS_INTERNAL, 12)
+        self.assertEqual(main.AUTO_WORKERS_EXTERNAL, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

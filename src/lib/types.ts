@@ -50,6 +50,10 @@ export interface Environment {
   cdnHost: string;
   cdnHosts?: string[];
   workDir: string;
+  workers?: number;
+  workersSetting?: number;
+  workersAuto?: number;
+  workersChoices?: number[];
   pythonVersion?: string;
   engineError?: string;
   probing?: boolean;

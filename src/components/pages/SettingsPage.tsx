@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FaSyncAlt, FaWifi } from "react-icons/fa";
-import { probeCdn, setCdnHost } from "../../backend";
+import { probeCdn, setCdnHost, setWorkers } from "../../backend";
 import { useEnvironment } from "../../lib/store";
 import { ActionButton, Column, EmptyState, Muted, Row, SectionTitle, StatTile, Tag, UiStyles } from "../ui/primitives";
 
@@ -39,6 +39,8 @@ export function SettingsPage() {
   const [probing, setProbing] = useState(false);
   const [savingHost, setSavingHost] = useState(false);
   const [cdnResult, setCdnResult] = useState("");
+  const [savingWorkers, setSavingWorkers] = useState(false);
+  const [workersResult, setWorkersResult] = useState("");
 
   const doProbe = async () => {
     if (probing) return;
@@ -70,6 +72,25 @@ export function SettingsPage() {
       setCdnResult("设置失败：" + String(err));
     } finally {
       setSavingHost(false);
+    }
+  };
+
+  const doSetWorkers = async (value: number) => {
+    if (savingWorkers) return;
+    setSavingWorkers(true);
+    setWorkersResult("");
+    try {
+      const r = await setWorkers(value);
+      setWorkersResult(r.ok
+        ? (value
+          ? ("已设为 " + value + " 线程")
+          : ("已设为自动（当前 " + (r.effective ?? 0) + " 线程）"))
+        : ("设置失败：" + (r.message ?? "")));
+      refreshEnv();
+    } catch (err) {
+      setWorkersResult("设置失败：" + String(err));
+    } finally {
+      setSavingWorkers(false);
     }
   };
 
@@ -151,6 +172,36 @@ export function SettingsPage() {
             </ActionButton>
           ))}
         </Row>
+      </Column>
+
+      <SectionTitle>下载并发</SectionTitle>
+      <Column style={{ gap: 6 }}>
+        <Muted>
+          当前：{env.workersSetting
+            ? ("手动 " + env.workersSetting + " 线程")
+            : ("自动（" + (env.workers ?? 0) + " 线程）")}
+        </Muted>
+        <Row style={{ flexWrap: "wrap", gap: 6 }}>
+          <ActionButton
+            variant={env.workersSetting ? undefined : "primary"}
+            disabled={savingWorkers}
+            onClick={() => void doSetWorkers(0)}
+          >
+            自动
+          </ActionButton>
+          {(env.workersChoices ?? [4, 8, 12, 16]).map((w) => (
+            <ActionButton
+              key={w}
+              variant={env.workersSetting === w ? "primary" : undefined}
+              disabled={savingWorkers}
+              onClick={() => void doSetWorkers(w)}
+            >
+              {w} 线程
+            </ActionButton>
+          ))}
+        </Row>
+        <Muted>自动：内部存储 12 线程、SD 卡/跨盘 4 线程（手机实测 12 线程最稳；上限 16）。</Muted>
+        {workersResult ? <Muted>{workersResult}</Muted> : null}
       </Column>
 
       <SectionTitle>说明</SectionTitle>

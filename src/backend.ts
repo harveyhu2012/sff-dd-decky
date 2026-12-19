@@ -11,6 +11,10 @@ export interface EnvironmentResult {
   cdnHost: string;
   cdnHosts?: string[];
   workDir: string;
+  workers?: number;
+  workersSetting?: number;
+  workersAuto?: number;
+  workersChoices?: number[];
   pythonVersion?: string;
   engineError?: string;
 }
@@ -89,6 +93,10 @@ export const probeCdn = callable<
 export const setCdnHost = callable<
   [host: string], { ok: boolean; host?: string; message?: string }
 >("set_cdn_host");
+export const setWorkers = callable<
+  [value: number],
+  { ok: boolean; workers?: number; effective?: number; message?: string }
+>("set_workers");
 
 // 全库扫描 / 版本固定
 export interface AllGameItem {

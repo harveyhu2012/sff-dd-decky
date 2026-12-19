@@ -140,10 +140,6 @@ def detect_sls_dir():
         return SLS_DIR_ENV
     return SLS_DIR
 
-# SFF: 并发下载线程数——容器内 IO 与 CPU 有限，8 是 GUI/CLI 实测稳妥值
-DOWNLOAD_WORKERS = 8
-
-
 def _work_dir():
     custom = os.environ.get(WORK_DIR_ENV, "").strip()
     if custom:
@@ -213,6 +209,46 @@ def _apply_saved_cdn_host():
             decky.logger.info("CDN 节点：自动（测速选择）")
     except Exception:
         decky.logger.exception("应用 CDN 节点设置失败")
+
+
+# 下载并发：手机实测（内部存储 + fastly + keep-alive）8 并发偏低、12 最稳；
+# SD 卡/跨盘随机写弱，自动降为 4。用户可在设置页手动 4/8/12/16。
+WORKERS_CHOICES = (4, 8, 12, 16)
+WORKERS_MAX = 16
+AUTO_WORKERS_INTERNAL = 12
+AUTO_WORKERS_EXTERNAL = 4
+
+
+def auto_workers():
+    """自动并发：内部存储（work 与 Steam 同设备）→ 12；跨盘（SD 卡）→ 4。"""
+    try:
+        work = _work_dir()
+        os.makedirs(work, exist_ok=True)
+        steam = detect_steam_root() or STEAM_ROOT
+        same = os.stat(work).st_dev == os.stat(steam).st_dev
+    except OSError:
+        same = True
+    return AUTO_WORKERS_INTERNAL if same else AUTO_WORKERS_EXTERNAL
+
+
+def workers_setting(settings):
+    """settings.workers 里的手动值：0=自动（缺失/非法也算 0）。"""
+    raw = settings.get("workers", 0) if isinstance(settings, dict) else 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 0
+    return value if 1 <= value <= WORKERS_MAX else 0
+
+
+def resolve_workers(settings, auto_value=None):
+    """settings.workers：0/缺失/非法 → auto_value；1..WORKERS_MAX → 该值。"""
+    manual = workers_setting(settings)
+    if manual:
+        return manual
+    if auto_value is None:
+        auto_value = auto_workers()
+    return auto_value
 
 
 # ---------------------------------------------------------------------------
@@ -421,11 +457,20 @@ def _run_install_job(job, appid):
     os.makedirs(work_dir, exist_ok=True)
     sink = _job_progress_sink(job)
     job.set_phase("== 开始安装 {} ==".format(appid))
+    # 并发线程：settings.workers（0=自动）。每次安装读最新设置，改完立即生效。
+    settings = load_settings()
+    workers = resolve_workers(settings)
+    w_mode = "手动" if workers_setting(settings) else "自动"
+    try:
+        decky.logger.info("[安装 %s] 并发线程：%s（%s）", appid, workers, w_mode)
+        job.log("[并发] {} 线程（{}）".format(workers, w_mode))
+    except Exception:
+        pass
     try:
         result = pipeline.run(
             appid, work_dir,
             steam_root=None, sls_dir=None,          # sff_dd 自动探测
-            workers=DOWNLOAD_WORKERS,
+            workers=workers,
             download_only=False, apply=True, force=True,
             verify_existing=True, progress=sink, keep_cache=False)
     except Exception as exc:
@@ -530,12 +575,19 @@ class Plugin:
                 cdn_hosts = list(cdn.HOSTS)
             except Exception:
                 pass
+        settings = load_settings()
+        w_setting = workers_setting(settings)
+        w_auto = auto_workers()
         env = {"ok": True, "engine": engine_ok,
                "steamRoot": self._env_cache.get("steamRoot", ""),
                "slsDir": self._env_cache.get("slsDir", ""),
                "cdnHost": cdn_host,
                "cdnHosts": cdn_hosts,
                "workDir": _work_dir(),
+               "workers": resolve_workers(settings, w_auto),
+               "workersSetting": w_setting,
+               "workersAuto": w_auto,
+               "workersChoices": list(WORKERS_CHOICES),
                "pythonVersion": sys.version.split()[0],
                "aesBackend": aes_backend,
                "engineError": _ENGINE_ERROR,
@@ -604,6 +656,23 @@ class Plugin:
         except Exception as exc:
             decky.logger.exception("set_cdn_host failed")
             return {"ok": False, "message": str(exc)}
+
+    async def set_workers(self, value: int = 0) -> dict:
+        """设置下载并发线程（0=自动，1~16=固定），持久化到 settings.json。"""
+        try:
+            v = int(value)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "并发数必须是整数"}
+        if v != 0 and not (1 <= v <= WORKERS_MAX):
+            return {"ok": False,
+                    "message": "并发数范围 1~{}（0=自动）".format(WORKERS_MAX)}
+        data = load_settings()
+        data["workers"] = v
+        if not save_settings(data):
+            return {"ok": False, "message": "设置保存失败"}
+        effective = v or auto_workers()
+        decky.logger.info("下载并发设置：%s", effective if v else "自动（{}）".format(effective))
+        return {"ok": True, "workers": v, "effective": effective}
 
     async def _main(self):
         """Decky 生命周期：插件加载完成、开始接收 RPC 之前调用（模板必需）。"""
