@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { FaDownload, FaFileCode, FaGamepad, FaSearch, FaSyncAlt } from "react-icons/fa";
 import { importLua, listLuaFiles, previewLua, searchGames, startInstall } from "../../backend";
 import type { LuaFileItem, LuaPreviewResponse } from "../../backend";
-import { openTab } from "../../nav";
+import { NAV_EVENT, openTab, takePendingAppId } from "../../nav";
+import { getSteamAppName } from "../../steam";
 import type { GameSearchResult } from "../../lib/types";
 import { ActionButton, Chip, EmptyState, Muted, Row, SectionTitle, Tag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
@@ -50,9 +51,22 @@ export function DownloaderPage() {
   const [luaScanMsg, setLuaScanMsg] = useState("");
   const [luaSelected, setLuaSelected] = useState("");
 
-  const doSearch = async () => {
-    const q = query.trim();
+  // 纯数字按 AppID 直接给卡片：不发商店搜索请求（按名搜索接口对数字命中率低还限速）。
+  const appIdCard = (id: string): GameSearchResult => ({
+    appId: id,
+    name: getSteamAppName(id) || ("AppID " + id),
+    image: "",
+    price: "",
+  });
+
+  const doSearch = async (qOverride?: string) => {
+    const q = (qOverride ?? query).trim();
     if (!q || searching) return;
+    if (/^\d+$/.test(q)) {
+      setMessage("");
+      setResults([appIdCard(q)]);
+      return;
+    }
     setSearching(true);
     setBusy(false);
     setMessage("");
@@ -119,6 +133,27 @@ export function DownloaderPage() {
     if (luaOpen) void doScanLua();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [luaOpen]);
+
+  // 从 QAM / 其他页面带 AppID 进来：预填搜索框并直接给出一张可安装卡片。
+  // 已挂载时走 NAV_EVENT，未挂载时走首次挂载；takePendingAppId 一次性取走。
+  useEffect(() => {
+    const applyPending = () => {
+      const pending = takePendingAppId();
+      if (!pending) return;
+      setQuery(pending);
+      setResults([{
+        appId: pending,
+        name: getSteamAppName(pending) || ("AppID " + pending),
+        image: "",
+        price: "",
+      }]);
+      setMessage("");
+    };
+    applyPending();
+    window.addEventListener(NAV_EVENT, applyPending);
+    return () => window.removeEventListener(NAV_EVENT, applyPending);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const doPreviewLua = async (pathOverride?: string) => {
     if (luaBusy) return;

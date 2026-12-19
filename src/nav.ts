@@ -16,6 +16,13 @@ export function getPendingAppId(): string {
   return pendingAppId;
 }
 
+// 取走并清空「待预填 appid」（下载页挂载时用一次，避免反复预填）。
+export function takePendingAppId(): string {
+  const id = pendingAppId;
+  pendingAppId = "";
+  return id;
+}
+
 export function openTab(tab: PageTab, appId = ""): void {
   pendingTab = tab;
   pendingAppId = appId;

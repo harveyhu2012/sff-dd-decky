@@ -8,17 +8,21 @@ import { DownloaderPage } from "./components/pages/DownloaderPage";
 import { QueuePage } from "./components/pages/QueuePage";
 import { LibraryPage } from "./components/pages/LibraryPage";
 import { SettingsPage } from "./components/pages/SettingsPage";
-import { useJobs } from "./lib/store";
-import { UiStyles } from "./components/ui/primitives";
+import { formatBytes, useJobs } from "./lib/store";
+import { ActionButton, Muted, Row, Tag, UiStyles } from "./components/ui/primitives";
+import { GameArt } from "./components/ui/GameArt";
+import { getSteamAppName, useCurrentAppId } from "./steam";
+import { listAllGames, startInstall } from "./backend";
+import type { AllGameItem } from "./backend";
 
 // SFF: 布局整体对齐原版 DownloaderPage——左侧 196px 侧栏（banner + 四个竖排
 // 入口）+ 右侧内容区独立滚动；L1/R1 切页（Steam 原生 tab 习惯）。
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261219-142036-8091";
+const BUILD_ID = "20261219-145753-6245";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "0.1.6";
+const VERSION = "0.1.7";
 
 const PAGES: PageTab[] = ["downloader", "queue", "library", "settings"];
 
@@ -124,27 +128,117 @@ function SffDeckPage() {
   );
 }
 
-// QAM 快捷面板：四个入口按钮直达对应页
+// QAM 快捷面板：有正在查看的游戏（库详情页 / 内嵌商店页）时显示当前游戏卡片，
+// 可直接下载 / 看进度 / 进管理；没有当前游戏时只保留「进入获取游戏」入口
+// （队列有活跃任务时再给一个队列入口）。
 function QuickAccessContent() {
+  const appId = useCurrentAppId();
   const [jobs] = useJobs();
+  const [games, setGames] = useState<AllGameItem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
   const activeCount = jobs.filter(
     (j) => j.status === "queued" || j.status === "running").length;
 
+  // 有当前游戏时拉一次全库列表判断是否已安装（SteamUI 内部接口拿不到安装状态）。
+  useEffect(() => {
+    if (!appId) {
+      setGames(null);
+      return;
+    }
+    let alive = true;
+    listAllGames().then((resp) => {
+      if (alive) setGames(resp.ok ? (resp.items ?? []) : []);
+    }).catch(() => {
+      if (alive) setGames([]);
+    });
+    return () => { alive = false; };
+  }, [appId]);
+
+  if (!appId) {
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
+        <ActionButton variant="primary" onClick={() => openTab("downloader")}>
+          <FaGamepad /> <span style={{ flex: 1 }}>进入获取游戏</span>
+        </ActionButton>
+        {activeCount > 0 ? (
+          <ActionButton onClick={() => openTab("queue")}>
+            <FaListUl /> <span style={{ flex: 1 }}>任务队列</span>
+            <span className="mdl-tag" style={{ color: "#fff", background: "#1a9fff" }}>{activeCount}</span>
+          </ActionButton>
+        ) : null}
+      </Focusable>
+    );
+  }
+
+  const job = jobs.find((j) => j.appId === appId
+    && (j.status === "running" || j.status === "queued"));
+  const installed = (games ?? []).some((g) => g.appid === appId);
+  const gameName = getSteamAppName(appId)
+    ?? (games ?? []).find((g) => g.appid === appId)?.name ?? "";
+  const title = gameName || ("AppID " + appId);
+  const pct = job && job.bytesTotal > 0
+    ? Math.min(100, Math.round((job.bytesDone / job.bytesTotal) * 100)) : 0;
+
+  const doInstall = async () => {
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const resp = await startInstall(appId, gameName);
+      if (resp.ok) openTab("queue");
+      else setMessage("无法开始：" + (resp.message ?? resp.code ?? "未知错误"));
+    } catch (err) {
+      setMessage("无法开始：" + String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Focusable style={{ display: "flex", flexDirection: "column", gap: 8, padding: 8 }}>
-      <DialogButton className="mdl-btn mdl-nav" noFocusRing onClick={() => openTab("downloader")}>
-        <FaGamepad /> <span style={{ flex: 1 }}>获取游戏</span>
-      </DialogButton>
-      <DialogButton className="mdl-btn mdl-nav" noFocusRing onClick={() => openTab("queue")}>
-        <FaListUl /> <span style={{ flex: 1 }}>任务队列</span>
-        {activeCount > 0 ? <span className="mdl-tag" style={{ color: "#fff", background: "#1a9fff" }}>{activeCount}</span> : null}
-      </DialogButton>
-      <DialogButton className="mdl-btn mdl-nav" noFocusRing onClick={() => openTab("library")}>
-        <FaDownload /> <span style={{ flex: 1 }}>已装游戏</span>
-      </DialogButton>
-      <DialogButton className="mdl-btn mdl-nav" noFocusRing onClick={() => openTab("settings")}>
-        <FaCog /> <span style={{ flex: 1 }}>设置</span>
-      </DialogButton>
+      <GameArt appId={appId} name={title} style={{ borderRadius: 10 }}>
+        <div style={{
+          position: "absolute", inset: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end",
+          padding: 8, gap: 4,
+          background: "linear-gradient(to top, rgba(0,0,0,0.75) 0%, rgba(0,0,0,0.2) 45%, transparent 70%)",
+        }}>
+          <div style={{ fontSize: "13px", fontWeight: 600, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {title}
+          </div>
+          <Row style={{ flexWrap: "wrap", gap: 4 }}>
+            <Tag>AppID {appId}</Tag>
+            {job ? (<Tag color={job.status === "running" ? "#1a9fff" : "#f5a623"}>
+              {job.status === "running" ? "下载中 " + pct + "%" : "队列中"}
+            </Tag>)
+              : games === null ? (<Tag>检查中…</Tag>)
+              : installed ? (<Tag color="#5cba47">已安装</Tag>) : (<Tag color="#8b929a">未安装</Tag>)}
+          </Row>
+        </div>
+      </GameArt>
+      {job && job.status === "running" ? (
+        <Muted>
+          {formatBytes(job.bytesDone)} / {formatBytes(job.bytesTotal)}
+          {job.speed ? " · " + formatBytes(job.speed) + "/s" : ""}
+        </Muted>
+      ) : null}
+      {message ? <Muted style={{ color: "#f5a623" }}>{message}</Muted> : null}
+      {job ? (
+        <ActionButton variant="primary" onClick={() => openTab("queue")}>
+          <FaListUl /> <span style={{ flex: 1 }}>查看进度</span>
+        </ActionButton>
+      ) : installed ? (
+        <ActionButton onClick={() => openTab("library")}>
+          <FaDownload /> <span style={{ flex: 1 }}>已安装（管理）</span>
+        </ActionButton>
+      ) : (
+        <ActionButton variant="primary" onClick={() => void doInstall()} disabled={busy || games === null}>
+          <FaDownload /> <span style={{ flex: 1 }}>{busy ? "提交中…" : "下载"}</span>
+        </ActionButton>
+      )}
+      <ActionButton onClick={() => openTab("downloader", appId)}>
+        <FaGamepad /> <span style={{ flex: 1 }}>打开 SFF</span>
+      </ActionButton>
     </Focusable>
   );
 }
