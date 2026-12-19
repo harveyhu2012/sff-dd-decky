@@ -408,11 +408,10 @@ def classify_lua(parsed, target):
     except Exception as exc:
         out["warnings"].append(
             "父 AppInfo 不可用（{}），lua 的 gid 全部按父 app 保存".format(exc))
-    candidates = []
-    for app_id in list(parsed.get("appids") or []) + listofdlc:
-        app_id = str(app_id)
-        if app_id != str(target) and app_id not in candidates:
-            candidates.append(app_id)
+    if parent_depots is None:
+        # 父 AppInfo 拿不到就无法判断归属：直接按父 app 保存，别去查 DLC
+        out["parent_gids"] = dict(gids)
+        return out
 
     def _dlc_meta(dlc_id):
         """拉一个 DLC 的 AppInfo → ``(dlc_id, meta, err)``。"""
@@ -429,27 +428,51 @@ def classify_lua(parsed, target):
         except Exception as exc:  # noqa: BLE001 - 单个 DLC 失败不影响其它
             return dlc_id, None, str(exc)
 
-    # 并发查 DLC AppInfo：串行时每个 DLC 一次网络请求（DLC 多的游戏要几十秒）
-    fetched = []
-    if len(candidates) > 1:
-        try:
-            with ThreadPoolExecutor(
-                    max_workers=min(8, len(candidates))) as _ex:
-                fetched = list(_ex.map(_dlc_meta, candidates))
-        except Exception:
-            fetched = [_dlc_meta(cid) for cid in candidates]
-    else:
-        fetched = [_dlc_meta(cid) for cid in candidates]
     dlc_depots = {}
-    for dlc_id, meta, _err in fetched:
-        if _err is not None:
-            out["warnings"].append(
-                "DLC {} 的 AppInfo 不可用：{}".format(dlc_id, _err))
-            continue
-        dlc_depots[dlc_id] = meta
-    if parent_depots is None:
-        out["parent_gids"] = dict(gids)
-        return out
+
+    def _load_dlcs(ids):
+        """并发拉一组 DLC 的 AppInfo（串行时每个 DLC 一次请求，多了要几十秒）。"""
+        if not ids:
+            return
+        if len(ids) > 1:
+            try:
+                with ThreadPoolExecutor(
+                        max_workers=min(8, len(ids))) as _ex:
+                    fetched = list(_ex.map(_dlc_meta, ids))
+            except Exception:
+                fetched = [_dlc_meta(cid) for cid in ids]
+        else:
+            fetched = [_dlc_meta(cid) for cid in ids]
+        for dlc_id, meta, _err in fetched:
+            if _err is not None:
+                out["warnings"].append(
+                    "DLC {} 的 AppInfo 不可用：{}".format(dlc_id, _err))
+                continue
+            dlc_depots[dlc_id] = meta
+
+    # 先查 lua 里「裸 addappid」的 appid（通常就是带 key 的 DLC）；
+    # listofdlc 只作兜底：lua 的 depot 还有没归属完的时候才去查
+    # （DLC 多的游戏 listofdlc 几十上百个，全查要几十秒）
+    primary = []
+    for app_id in list(parsed.get("appids") or []):
+        app_id = str(app_id)
+        if app_id != str(target) and app_id not in primary:
+            primary.append(app_id)
+    fallback_dlc = []
+    for app_id in listofdlc:
+        app_id = str(app_id)
+        if app_id != str(target) and app_id not in primary \
+                and app_id not in fallback_dlc:
+            fallback_dlc.append(app_id)
+    _load_dlcs(primary)
+    if fallback_dlc:
+        claimed_d = set()
+        for _meta in dlc_depots.values():
+            claimed_d |= _meta["depots"]
+        unassigned = {d for d in list(keys) + list(gids)
+                      if d not in parent_depots and d not in claimed_d}
+        if unassigned:
+            _load_dlcs(fallback_dlc)
     claimed = set()
     for dlc_id, meta in dlc_depots.items():
         dmap = {d: g for d, g in gids.items() if d in meta["depots"]}
