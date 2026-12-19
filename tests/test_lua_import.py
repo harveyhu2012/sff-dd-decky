@@ -35,15 +35,70 @@ import main  # noqa: E402
 # 引擎从 sff-droiddeck 导入（避免命中包内旧副本）
 if str(_WORKSPACE / "sff-droiddeck") not in sys.path:
     sys.path.insert(0, str(_WORKSPACE / "sff-droiddeck"))
+from sff_dd import appinfo as engine_appinfo  # noqa: E402
 from sff_dd import lua_parse  # noqa: E402
 
 KEY_A = "a1" * 32
+KEY_B = "b2" * 32
 LUA_TEXT = (
     "-- Demo Game 1234560\n"
     "addappid(1234560)\n"
     'addappid(1234561, 1, "%s")\n'
     'setManifestid(1234561, "555666777")\n'
 ) % KEY_A
+
+# DLC 样本（复刻 lua.tools 风格：主 AppID 带 key、DLC 分节、shared）
+DLC_LUA = (
+    'addappid(4150720, 1, "' + KEY_A + '")\n'
+    'addappid(4150721, 1, "' + KEY_B + '")\n'
+    'setManifestid(4150721, "9001")\n'
+    'addappid(5614660)\n'
+    'addappid(5614661, 1, "' + KEY_A + '")\n'
+    'setManifestid(5614661, "9002")\n'
+    'addappid(5614662, 1, "' + KEY_B + '")\n'
+    'setManifestid(5614662, "9003")\n'
+    'addappid(5614680)\n'
+    'addappid(5614680, 1, "' + KEY_A + '")\n'
+    'setManifestid(5614680, "9004")\n'
+)
+
+_FAKE_APPS = {
+    "1234560": {
+        "common": {"name": "Demo"},
+        "config": {"installdir": "DemoDir"},
+        "depots": {"1234561": {
+            "config": {"oslist": "windows"},
+            "manifests": {"public": {"gid": "111", "size": "1024"}}}},
+    },
+    "4150720": {
+        "common": {"name": "PUKEY"},
+        "config": {"installdir": "PUKEY_DIR"},
+        "extended": {"listofdlc": "5614680"},
+        "depots": {"4150721": {
+            "config": {"oslist": "windows"},
+            "manifests": {"public": {"gid": "111", "size": "1172701472"}}}},
+    },
+    "5614660": {
+        "common": {"name": "PUKEY OST"},
+        "config": {"installdir": "PUKEY Dir Soundtrack"},
+        "depots": {
+            "5614661": {"manifests": {"public": {"gid": "222"}}},
+            "5614662": {"manifests": {"public": {"gid": "333"}}},
+        },
+    },
+    "5614680": {
+        "common": {"name": "PUKEY Artworks"},
+        "config": {"installdir": ""},
+        "depots": {"5614680": {"manifests": {"public": {"gid": "444"}}}},
+    },
+}
+
+
+def fake_fetch_info(app_id, timeout=40):
+    app_id = str(app_id)
+    if app_id in _FAKE_APPS:
+        return _FAKE_APPS[app_id]
+    raise KeyError(app_id)
 
 
 class _FakeJob(object):
@@ -79,7 +134,7 @@ class UserKeysTest(unittest.TestCase):
 
     def test_missing_file_returns_empty(self):
         self.assertEqual(main.load_userkeys(self.path),
-                         {"keys": {}, "pins": {}})
+                         {"keys": {}, "pins": {}, "dlcs": {}})
 
     def test_merge_added_updated_and_pins(self):
         added, updated, saved = main.merge_user_keys(
@@ -189,6 +244,11 @@ class LuaRpcTest(unittest.TestCase):
             mock.patch.object(
                 main, "depotkeys",
                 types.SimpleNamespace(get_key=lambda _d: "")),
+            mock.patch.object(
+                main, "appinfo",
+                types.SimpleNamespace(
+                    fetch_info=fake_fetch_info,
+                    plan_depots=engine_appinfo.plan_depots)),
         ]
         for p in self._patches:
             p.start()
@@ -222,6 +282,24 @@ class LuaRpcTest(unittest.TestCase):
         again = asyncio.run(self.plugin.import_lua(text=LUA_TEXT))
         self.assertEqual(again["addedKeys"], 0)
 
+    def test_import_lua_groups_dlc_pins(self):
+        """主 AppID 带 key 的 lua：父 pin 只留父 depot，DLC 的 gid 写到 DLC appid。"""
+        result = asyncio.run(self.plugin.import_lua(text=DLC_LUA))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["appid"], "4150720")
+        self.assertEqual(result["dlcs"], ["5614660", "5614680"])
+        data = main.load_userkeys()
+        self.assertEqual(data["pins"]["4150720"], {"4150721": "9001"})
+        self.assertEqual(data["pins"]["5614660"],
+                         {"5614661": "9002", "5614662": "9003"})
+        self.assertEqual(data["pins"]["5614680"], {"5614680": "9004"})
+        self.assertEqual(data["dlcs"], {"4150720": ["5614660", "5614680"]})
+        preview = asyncio.run(self.plugin.preview_lua(text=DLC_LUA))
+        self.assertTrue(preview["ok"])
+        self.assertEqual(len(preview["dlcs"]), 2)
+        self.assertEqual(preview["dlcs"][0]["installdir"], "PUKEY Dir Soundtrack")
+        self.assertEqual(preview["dlcs"][1]["installdir"], "")
+
     def test_import_lua_rejects_noise(self):
         empty = asyncio.run(self.plugin.import_lua(text="-- nothing here\n"))
         self.assertFalse(empty["ok"])
@@ -250,6 +328,30 @@ class LuaRpcTest(unittest.TestCase):
         self.assertEqual(calls["kwargs"].get("lua_overrides"),
                          {"keys": {"1234561": KEY_A},
                           "gids": {"1234561": "555"}})
+
+    def test_run_install_job_installs_dlcs_independently(self):
+        """父子 DLC 分开装：dlcs[父] 里的每个 DLC 都各自调用一次 pipeline.run。"""
+        main.merge_user_keys(
+            {"4150721": KEY_A, "5614661": KEY_B}, "4150720",
+            {"4150721": "9001"}, None,
+            {"5614660": {"5614661": "9002"}}, ["5614660"])
+        calls = []
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls.append((appid, kwargs.get("lua_overrides")))
+                return {"install": None, "download": {}}
+
+        job = _FakeJob("4150720")
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            main._run_install_job(job, "4150720")
+        self.assertEqual([c[0] for c in calls], ["4150720", "5614660"])
+        self.assertEqual(calls[0][1]["gids"], {"4150721": "9001"})
+        self.assertEqual(calls[1][1]["gids"], {"5614661": "9002"})
+        self.assertTrue(any("[DLC]" in line for line in job.logs))
 
 
 if __name__ == "__main__":

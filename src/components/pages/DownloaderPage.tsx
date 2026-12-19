@@ -163,7 +163,8 @@ export function DownloaderPage() {
         setLuaMessage("已保存 key，但没识别出 AppID，无法自动开始下载。");
         return;
       }
-      setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个。开始下载…");
+      const dlcNote = (resp.dlcs ?? []).length ? "，DLC " + (resp.dlcs ?? []).length + " 个将跟随独立安装" : "";
+      setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个" + dlcNote + "。开始下载…");
       const started = await startInstall(appId, "");
       if (started.ok) {
         openTab("queue");
@@ -264,6 +265,11 @@ export function DownloaderPage() {
                 </Tag>
                 {(luaPreview.gidsCount ?? 0) > 0 ? <Tag color="#f5a623">固定 gid {luaPreview.gidsCount}</Tag> : null}
                 {(luaPreview.tokensCount ?? 0) > 0 ? <Tag>token {luaPreview.tokensCount}</Tag> : null}
+                {(luaPreview.dlcs ?? []).map((d) => (
+                  <Tag key={d.appid} color="#a78bfa">
+                    DLC {d.appid}{d.name ? " · " + d.name : ""}（独立安装）
+                  </Tag>
+                ))}
               </Row>
               {(luaPreview.depots ?? []).slice(0, 8).map((d) => (
                 <Muted key={d.depotId}>

@@ -272,13 +272,14 @@ def _userkeys_path():
 
 
 def _empty_userkeys():
-    return {"keys": {}, "pins": {}}
+    return {"keys": {}, "pins": {}, "dlcs": {}}
 
 
 def load_userkeys(path=None):
     """读取 userkeys.json；缺失/损坏返回空结构。
 
-    结构：``{"keys": {depot_id: key}, "pins": {appid: {depot_id: gid}}}``
+    结构：``{"keys": {depot_id: key}, "pins": {appid: {depot_id: gid}},
+    "dlcs": {parent_appid: [dlc_appid, ...]}}``
     """
     path = path or _userkeys_path()
     try:
@@ -290,9 +291,12 @@ def load_userkeys(path=None):
         return _empty_userkeys()
     keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
     pins = data.get("pins") if isinstance(data.get("pins"), dict) else {}
+    dlcs = data.get("dlcs") if isinstance(data.get("dlcs"), dict) else {}
     return {"keys": {str(k): str(v) for k, v in keys.items() if v},
             "pins": {str(a): {str(d): str(g) for d, g in (m or {}).items() if g}
-                     for a, m in pins.items() if isinstance(m, dict)}}
+                     for a, m in pins.items() if isinstance(m, dict)},
+            "dlcs": {str(a): [str(d) for d in (lst or []) if str(d).isdigit()]
+                     for a, lst in dlcs.items() if isinstance(lst, list)}}
 
 
 def save_userkeys(data, path=None):
@@ -309,11 +313,13 @@ def save_userkeys(data, path=None):
         return False
 
 
-def merge_user_keys(keys, appid="", gids=None, path=None):
+def merge_user_keys(keys, appid="", gids=None, path=None,
+                    pins_map=None, dlcs=None):
     """把 lua 解析结果合并进用户 key 库。
 
     返回 ``(新增 key 数, 更新 key 数, 保存成功)``；``gids`` 非空时同时
-    写 ``pins[appid]``（该 appid 的固定版本覆盖）。
+    写 ``pins[appid]``（该 appid 的固定版本覆盖）；``pins_map`` 可一次写
+    多个 appid 的 pins（DLC）；``dlcs`` 非 None 时写 ``dlcs[appid]``。
     """
     data = load_userkeys(path)
     old = data["keys"]
@@ -335,6 +341,12 @@ def merge_user_keys(keys, appid="", gids=None, path=None):
     if appid and gids:
         data["pins"][str(appid)] = {str(d): str(g)
                                     for d, g in gids.items() if g}
+    for app_id, gmap in (pins_map or {}).items():
+        if gmap:
+            data["pins"][str(app_id)] = {str(d): str(g)
+                                         for d, g in gmap.items() if g}
+    if appid and dlcs is not None:
+        data["dlcs"][str(appid)] = [str(d) for d in dlcs if str(d).isdigit()]
     saved = save_userkeys(data, path)
     return added, updated, saved
 
@@ -347,6 +359,74 @@ def lua_overrides_for(appid):
     if not keys and not gids:
         return None
     return {"keys": keys, "gids": gids}
+
+
+def classify_lua(parsed, target):
+    """按归属拆分 lua 覆盖：父 app 的 gid / DLC appid 的 gid / 父→DLC 列表。
+
+    DLC 的 depot（``hasdepotsindlc``）不在父 app 的 AppInfo 里，只能按 DLC
+    自己的 AppID 单独安装（独立 ACF/目录）；写进父 ACF 会被 Steam 移除并
+    触发 Update Required。
+
+    返回 ``{"parent_gids": {...}, "dlc_gids": {dlc_appid: {...}},
+    "dlc_info": [{appid, name, installdir, depots, gids}], "warnings": [...]}``；
+    父 AppInfo 不可用时退化为「gid 全部按父 app 保存」。
+    """
+    out = {"parent_gids": {}, "dlc_gids": {}, "dlc_info": [], "warnings": []}
+    gids = {str(k): str(v) for k, v in (parsed.get("gids") or {}).items() if v}
+    keys = parsed.get("keys") or {}
+    parent_depots = None
+    listofdlc = []
+    try:
+        app = appinfo.fetch_info(target)
+        plan = appinfo.plan_depots(target, app)
+        parent_depots = set(plan["depots"].keys())
+        raw = str(((app.get("extended") or {}).get("listofdlc")) or "")
+        listofdlc = [x.strip() for x in raw.split(",") if x.strip().isdigit()]
+    except Exception as exc:
+        out["warnings"].append(
+            "父 AppInfo 不可用（{}），lua 的 gid 全部按父 app 保存".format(exc))
+    candidates = []
+    for app_id in list(parsed.get("appids") or []) + listofdlc:
+        app_id = str(app_id)
+        if app_id != str(target) and app_id not in candidates:
+            candidates.append(app_id)
+    dlc_depots = {}
+    for dlc_id in candidates:
+        try:
+            dapp = appinfo.fetch_info(dlc_id)
+            dplan = appinfo.plan_depots(dlc_id, dapp)
+            dlc_depots[dlc_id] = {
+                "depots": set(dplan["depots"].keys()),
+                "name": dplan.get("name") or "",
+                "installdir": dplan.get("installdir") or "",
+            }
+        except Exception as exc:
+            out["warnings"].append("DLC {} 的 AppInfo 不可用：{}".format(dlc_id, exc))
+    if parent_depots is None:
+        out["parent_gids"] = dict(gids)
+        return out
+    claimed = set()
+    for dlc_id, meta in dlc_depots.items():
+        dmap = {d: g for d, g in gids.items() if d in meta["depots"]}
+        has_key = any(d in keys for d in meta["depots"])
+        if not dmap and not has_key:
+            continue
+        out["dlc_gids"][dlc_id] = dmap
+        out["dlc_info"].append({
+            "appid": dlc_id,
+            "name": meta["name"],
+            "installdir": meta["installdir"],
+            "depots": sorted(meta["depots"]),
+            "gids": len(dmap),
+        })
+        claimed |= meta["depots"]
+    out["parent_gids"] = {d: g for d, g in gids.items() if d in parent_depots}
+    # 未归属的 gid 留在父 pin（无害：prepare_stage 只对父 AppInfo 已有 depot 生效）
+    for d, g in gids.items():
+        if d not in parent_depots and d not in claimed:
+            out["parent_gids"][d] = g
+    return out
 
 
 def read_lua_source(text="", path=""):
@@ -688,9 +768,37 @@ def _run_install_job(job, appid):
                 ", ".join(skipped)))
     except Exception:
         pass
+    # 论坛 lua 里属于 DLC 的 depot：按 DLC AppID 单独安装（独立 ACF/目录），
+    # 不能并入父游戏 ACF（Steam 会移除并置 Update Required）。
+    dlc_lines = []
+    try:
+        dlcs = (load_userkeys().get("dlcs") or {}).get(str(appid)) or []
+    except Exception:
+        dlcs = []
+    for dlc_id in dlcs:
+        try:
+            job.set_phase("== 安装 DLC {}（独立 ACF/目录）==".format(dlc_id))
+            job.log("[DLC] 开始安装 {}".format(dlc_id))
+            decky.logger.info("[安装 %s] 开始安装 DLC %s", appid, dlc_id)
+            dlc_overrides = lua_overrides_for(dlc_id)
+            pipeline.run(
+                str(dlc_id), install_work_dir(dlc_id),
+                steam_root=None, sls_dir=None,
+                workers=workers, download_only=False, apply=True, force=True,
+                verify_existing=True, progress=_job_progress_sink(job),
+                keep_cache=False, lua_overrides=dlc_overrides)
+            dlc_lines.append("DLC {} 已独立安装".format(dlc_id))
+            job.log("[DLC] {} 安装完成".format(dlc_id))
+        except Exception as exc:
+            dlc_lines.append("DLC {} 失败：{}".format(dlc_id, exc))
+            job.log("[警告] DLC {} 安装失败：{}".format(dlc_id, exc))
+            decky.logger.warning("[安装 %s] DLC %s 安装失败：%s",
+                                 appid, dlc_id, exc)
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
-    lines = report.describe() if report is not None and hasattr(report, "describe") else []
+    lines = (report.describe()
+             if report is not None and hasattr(report, "describe") else [])
+    lines = list(lines) + dlc_lines
     # 保持真实下载字节收尾——之前 set_progress(1, 1) 会把显示伪装成 1B/1B
     job.finish_ok("\n".join(lines) if lines else "安装完成")
 
@@ -992,9 +1100,12 @@ class Plugin:
                     continue
                 depots.append({"depotId": depot_id, "hasKey": False,
                                "keyKnown": False, "gid": gid})
+            target = parsed.get("appid") or ""
+            grouped = (await asyncio.to_thread(classify_lua, parsed, target)
+                       if target else {"dlc_info": [], "warnings": []})
             return _json_safe({
                 "ok": True,
-                "appid": parsed.get("appid") or "",
+                "appid": target,
                 "filename": filename,
                 "keysCount": len(parsed["keys"]),
                 "newKeys": new_keys,
@@ -1002,7 +1113,9 @@ class Plugin:
                 "tokensCount": len(parsed["tokens"]),
                 "appids": parsed.get("appids") or [],
                 "depots": depots,
-                "warnings": parsed.get("warnings") or [],
+                "dlcs": grouped.get("dlc_info") or [],
+                "warnings": (parsed.get("warnings") or [])
+                            + (grouped.get("warnings") or []),
             })
         except Exception as exc:
             decky.logger.exception("preview_lua failed")
@@ -1026,13 +1139,22 @@ class Plugin:
             if not parsed["keys"] and not parsed["gids"]:
                 return {"ok": False,
                         "message": "lua 里没有可用的 depot key / setManifestid 行"}
+            # 按归属拆分：父 app 的 gid 写 pins[父]；DLC 的 gid 写 pins[DLC]，
+            # 并记录 dlcs[父] 供安装父游戏后连带独立安装 DLC（不能并入父 ACF）。
+            grouped = await asyncio.to_thread(classify_lua, parsed, target)
+            pins_map = {dlc_id: gmap
+                        for dlc_id, gmap in (grouped.get("dlc_gids") or {}).items()
+                        if gmap}
+            dlc_ids = [str(d) for d in (grouped.get("dlc_gids") or {}).keys()]
             added, updated, saved = await asyncio.to_thread(
-                merge_user_keys, parsed["keys"], target, parsed["gids"])
+                merge_user_keys, parsed["keys"], target,
+                grouped.get("parent_gids") or {}, None, pins_map, dlc_ids)
             if not saved:
                 return {"ok": False, "message": "用户 key 库保存失败"}
             decky.logger.info(
-                "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d",
-                target, added, updated, len(parsed["gids"]))
+                "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d（父 %d / DLC %d 个）",
+                target, added, updated, len(parsed["gids"]),
+                len(grouped.get("parent_gids") or {}), len(dlc_ids))
             return _json_safe({
                 "ok": True,
                 "appid": target,
@@ -1040,7 +1162,9 @@ class Plugin:
                 "updatedKeys": updated,
                 "gidsCount": len(parsed["gids"]),
                 "tokensCount": len(parsed["tokens"]),
-                "warnings": parsed.get("warnings") or [],
+                "dlcs": dlc_ids,
+                "warnings": (parsed.get("warnings") or [])
+                            + (grouped.get("warnings") or []),
             })
         except Exception as exc:
             decky.logger.exception("import_lua failed")

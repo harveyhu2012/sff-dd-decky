@@ -171,6 +171,14 @@ export interface LuaDepotSummary {
   gid: string;
 }
 
+export interface LuaDlcSummary {
+  appid: string;
+  name: string;
+  installdir: string;
+  depots: string[];
+  gids: number;
+}
+
 export interface LuaPreviewResponse {
   ok: boolean;
   message?: string;
@@ -182,6 +190,7 @@ export interface LuaPreviewResponse {
   tokensCount?: number;
   appids?: string[];
   depots?: LuaDepotSummary[];
+  dlcs?: LuaDlcSummary[];
   warnings?: string[];
 }
 
@@ -193,6 +202,7 @@ export interface LuaImportResponse {
   updatedKeys?: number;
   gidsCount?: number;
   tokensCount?: number;
+  dlcs?: string[];
   warnings?: string[];
 }
 
