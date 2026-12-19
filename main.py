@@ -181,18 +181,36 @@ def save_settings(data, path=None):
         return False
 
 
+# 默认固定节点：实测 fastly 带宽明显高于 alibaba/akamai/tyo3
+# （5.6 MB/s vs 0.6 MB/s）。用户可在设置页切「自动」改为测速选择。
+DEFAULT_CDN_HOST = "fastly.cdn.steampipe.steamcontent.com"
+
+
+def resolve_cdn_host(settings):
+    """从设置决定固定 CDN 节点。
+
+    * 有 ``cdnHost`` 键（含空串）→ 按其值（空串 = 用户显式选了「自动」）；
+    * 没有该键（首次安装/升级）→ 默认固定 Fastly。
+    """
+    if isinstance(settings, dict) and "cdnHost" in settings:
+        return str(settings.get("cdnHost") or "").strip()
+    return DEFAULT_CDN_HOST
+
+
 def _apply_saved_cdn_host():
-    """把 settings.json 里保存的固定 CDN 节点应用到 cdn（引擎加载后调用）。"""
+    """把 settings.json 里的固定 CDN 节点应用到 cdn（引擎加载后调用）。"""
     if cdn is None:
         return
     try:
         setter = getattr(cdn, "set_pinned_host", None)
         if not callable(setter):
             return
-        host = str(load_settings().get("cdnHost") or "").strip()
+        host = resolve_cdn_host(load_settings())
         if host:
             setter(host)
             decky.logger.info("CDN 固定节点：%s", host)
+        else:
+            decky.logger.info("CDN 节点：自动（测速选择）")
     except Exception:
         decky.logger.exception("应用 CDN 节点设置失败")
 

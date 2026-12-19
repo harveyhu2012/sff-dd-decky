@@ -131,6 +131,7 @@ export function SettingsPage() {
             ? ("固定节点 " + cdnLabel(env.cdnHost) + "（失败会自动切到其它节点兜底）")
             : "自动（测速选择最快节点）"}
         </Muted>
+        <Muted>默认固定 Fastly（实测最快）；点「自动」改为每次测速选择。</Muted>
         <Row style={{ flexWrap: "wrap", gap: 6 }}>
           <ActionButton
             variant={env.cdnHost ? undefined : "primary"}

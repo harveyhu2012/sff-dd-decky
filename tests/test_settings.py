@@ -59,6 +59,15 @@ class SettingsTest(unittest.TestCase):
             # tmp 文件不应残留
             self.assertFalse((Path(str(path) + ".tmp")).exists())
 
+    def test_resolve_cdn_host_default_and_explicit_auto(self):
+        """缺省（无 cdnHost 键）→ Fastly；显式空串 → 自动；有值 → 该值。"""
+        self.assertEqual(main.resolve_cdn_host({}), main.DEFAULT_CDN_HOST)
+        self.assertEqual(main.DEFAULT_CDN_HOST,
+                         "fastly.cdn.steampipe.steamcontent.com")
+        self.assertEqual(main.resolve_cdn_host({"cdnHost": ""}), "")
+        self.assertEqual(
+            main.resolve_cdn_host({"cdnHost": "example.com"}), "example.com")
+
 
 if __name__ == "__main__":
     unittest.main()
