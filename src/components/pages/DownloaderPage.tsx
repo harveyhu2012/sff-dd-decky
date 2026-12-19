@@ -50,6 +50,8 @@ export function DownloaderPage() {
   const [luaScanBusy, setLuaScanBusy] = useState(false);
   const [luaScanMsg, setLuaScanMsg] = useState("");
   const [luaSelected, setLuaSelected] = useState("");
+  // lua 解析 / 导入时的状态提示（zip 解析可能要几十秒，必须有反馈）
+  const [luaHint, setLuaHint] = useState("");
 
   // 纯数字按 AppID 直接给卡片：不发商店搜索请求（按名搜索接口对数字命中率低还限速）。
   const appIdCard = (id: string): GameSearchResult => ({
@@ -168,6 +170,9 @@ export function DownloaderPage() {
     setLuaBusy(true);
     setLuaMessage("");
     setLuaPreview(null);
+    setLuaHint(/\.zip$/i.test(usePath)
+      ? "正在解析 zip：读取 lua、校验本地 manifest（首次可能要十几秒）…"
+      : "正在解析 lua 并检查本地 manifest（可能需要十几秒）…");
     try {
       const resp = await previewLua(useText, usePath);
       if (!resp.ok) {
@@ -180,6 +185,7 @@ export function DownloaderPage() {
       setLuaMessage("解析失败：" + String(err));
     } finally {
       setLuaBusy(false);
+      setLuaHint("");
     }
   };
 
@@ -187,6 +193,7 @@ export function DownloaderPage() {
     if (luaBusy) return;
     setLuaBusy(true);
     setLuaMessage("");
+    setLuaHint("正在保存 lua（key / 固定版本 / 本地 manifest 登记）…");
     try {
       const resp = await importLua("", luaText, luaPath.trim());
       if (!resp.ok) {
@@ -205,8 +212,10 @@ export function DownloaderPage() {
           + ((lm.wouldPin ?? []).length ? "（另固定 " + (lm.wouldPin ?? []).length + " 个）" : "")
         : "";
       setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个" + dlcNote + lmNote + "。开始下载…");
+      setLuaHint("正在建立下载任务（后端要查 AppInfo，可能需要十几秒）…");
       const started = await startInstall(appId, "");
       if (started.ok) {
+        setLuaHint("已提交，正在跳转到任务队列…");
         openTab("queue");
       } else {
         setLuaMessage("已保存 lua，但下载没能开始：" + (started.message ?? started.code ?? "未知错误"));
@@ -215,6 +224,7 @@ export function DownloaderPage() {
       setLuaMessage("导入失败：" + String(err));
     } finally {
       setLuaBusy(false);
+      setLuaHint("");
     }
   };
 
@@ -251,6 +261,12 @@ export function DownloaderPage() {
             论坛 lua（addappid / setManifestid 语法）不能直接交给 SLSsteam 加载；
             这里只提取 depot key 存进用户库、把 setManifestid 当作版本固定，然后照常下载。
           </Muted>
+          {luaBusy && luaHint ? (
+            <Row>
+              <FaSyncAlt className="mdl-spin" />
+              <Muted style={{ color: "#1a9fff" }}>{luaHint}</Muted>
+            </Row>
+          ) : null}
           <Row style={{ width: "100%" }}>
             <ActionButton onClick={() => void doScanLua()} disabled={luaScanBusy}>
               {luaScanBusy ? <FaSyncAlt className="mdl-spin" /> : <FaSearch />} 扫描下载目录
@@ -282,7 +298,7 @@ export function DownloaderPage() {
               />
             </Focusable>
             <ActionButton onClick={() => void doPreviewLua()} disabled={luaBusy}>
-              解析预览
+              {luaBusy ? <FaSyncAlt className="mdl-spin" /> : <FaSearch />} 解析预览
             </ActionButton>
           </Row>
           <textarea
@@ -395,7 +411,7 @@ export function DownloaderPage() {
 
       {busy ? (
         <Row style={{ marginTop: 8 }}>
-          <FaDownload /> <Muted>提交安装任务…</Muted>
+          <FaSyncAlt className="mdl-spin" /> <Muted>正在建立下载任务（后端查 AppInfo，可能十几秒）…</Muted>
         </Row>
       ) : null}
     </div>

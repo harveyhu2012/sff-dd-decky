@@ -413,20 +413,40 @@ def classify_lua(parsed, target):
         app_id = str(app_id)
         if app_id != str(target) and app_id not in candidates:
             candidates.append(app_id)
-    dlc_depots = {}
-    for dlc_id in candidates:
+
+    def _dlc_meta(dlc_id):
+        """拉一个 DLC 的 AppInfo → ``(dlc_id, meta, err)``。"""
         try:
             dapp = appinfo.fetch_info(dlc_id)
             dplan = appinfo.plan_depots(dlc_id, dapp)
-            dlc_depots[dlc_id] = {
+            return dlc_id, {
                 "depots": set(dplan["depots"].keys()),
                 "name": dplan.get("name") or "",
                 "installdir": dplan.get("installdir") or "",
                 "gids": {str(d): str((info or {}).get("gid") or "")
                          for d, info in (dplan.get("depots") or {}).items()},
-            }
-        except Exception as exc:
-            out["warnings"].append("DLC {} 的 AppInfo 不可用：{}".format(dlc_id, exc))
+            }, None
+        except Exception as exc:  # noqa: BLE001 - 单个 DLC 失败不影响其它
+            return dlc_id, None, str(exc)
+
+    # 并发查 DLC AppInfo：串行时每个 DLC 一次网络请求（DLC 多的游戏要几十秒）
+    fetched = []
+    if len(candidates) > 1:
+        try:
+            with ThreadPoolExecutor(
+                    max_workers=min(8, len(candidates))) as _ex:
+                fetched = list(_ex.map(_dlc_meta, candidates))
+        except Exception:
+            fetched = [_dlc_meta(cid) for cid in candidates]
+    else:
+        fetched = [_dlc_meta(cid) for cid in candidates]
+    dlc_depots = {}
+    for dlc_id, meta, _err in fetched:
+        if _err is not None:
+            out["warnings"].append(
+                "DLC {} 的 AppInfo 不可用：{}".format(dlc_id, _err))
+            continue
+        dlc_depots[dlc_id] = meta
     if parent_depots is None:
         out["parent_gids"] = dict(gids)
         return out
@@ -1499,14 +1519,20 @@ class Plugin:
             parsed = lua_parse.parse_lua(content, filename=filename)
             userkeys = load_userkeys()
             known_user = userkeys.get("keys") or {}
+            # 批量查内置 key 池（逐条 get_key 会为每个 depot 开一次 sqlite）
+            builtin_ids = set()
+            try:
+                _ids = list(parsed["keys"].keys())
+                if hasattr(depotkeys, "get_keys"):
+                    builtin_ids = set((depotkeys.get_keys(_ids) or {}).keys())
+                else:
+                    builtin_ids = {d for d in _ids if depotkeys.get_key(d)}
+            except Exception:
+                builtin_ids = set()
             depots = []
             new_keys = 0
             for depot_id, _key in sorted(parsed["keys"].items()):
-                in_builtin = False
-                try:
-                    in_builtin = bool(depotkeys.get_key(depot_id))
-                except Exception:
-                    in_builtin = False
+                in_builtin = depot_id in builtin_ids
                 in_user = depot_id in known_user
                 depots.append({
                     "depotId": depot_id,
