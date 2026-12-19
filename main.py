@@ -80,6 +80,10 @@ def _ensure_engine():
             _ENGINE_ERROR = ""
             _engine_loaded = True
             decky.logger.info("sff_dd 引擎惰性加载成功")
+            try:
+                decky.logger.info("AES 后端：%s", chunk_dl.aes_backend())
+            except Exception:
+                pass
             return True
         except Exception as _exc:
             import traceback as _tb
@@ -352,12 +356,36 @@ def _run_install_job(job, appid):
     os.makedirs(work_dir, exist_ok=True)
     sink = _job_progress_sink(job)
     job.set_phase("== 开始安装 {} ==".format(appid))
-    result = pipeline.run(
-        appid, work_dir,
-        steam_root=None, sls_dir=None,          # sff_dd 自动探测
-        workers=DOWNLOAD_WORKERS,
-        download_only=False, apply=True, force=True,
-        verify_existing=True, progress=sink, keep_cache=False)
+    try:
+        result = pipeline.run(
+            appid, work_dir,
+            steam_root=None, sls_dir=None,          # sff_dd 自动探测
+            workers=DOWNLOAD_WORKERS,
+            download_only=False, apply=True, force=True,
+            verify_existing=True, progress=sink, keep_cache=False)
+    except Exception as exc:
+        # 失败原因要落到 PluginLoader.log：以前只有 Job 内存里有
+        # （job.log / finish_error），日志文件里啥都看不到，排查只能靠猜。
+        try:
+            decky.logger.error("[安装 %s] 失败：%s", appid, exc)
+            tail = (job.snapshot() or {}).get("logs") or []
+            if tail:
+                decky.logger.error("[安装 %s] 最近日志：\n%s", appid,
+                                   "\n".join(tail[-20:]))
+        except Exception:
+            pass
+        raise
+    # 缺 key 被跳过的 depot 也提示到日志（安装成功时）
+    try:
+        skipped = [d for d, r in (result.get("download") or {}).items()
+                   if isinstance(r, dict) and r.get("skipped")]
+        if skipped:
+            decky.logger.warning("[安装 %s] 缺 depot key 已跳过：%s（该部分内容缺失）",
+                                 appid, ", ".join(skipped))
+            job.log("[警告] 缺 depot key 已跳过：{}（安装后游戏会缺这部分内容）".format(
+                ", ".join(skipped)))
+    except Exception:
+        pass
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
     lines = report.describe() if report is not None and hasattr(report, "describe") else []
@@ -423,12 +451,19 @@ class Plugin:
         不能每次轮询都跑。
         """
         engine_ok = _ensure_engine()
+        aes_backend = ""
+        if engine_ok and chunk_dl is not None:
+            try:
+                aes_backend = chunk_dl.aes_backend()
+            except Exception:
+                aes_backend = ""
         env = {"ok": True, "engine": engine_ok,
                "steamRoot": self._env_cache.get("steamRoot", ""),
                "slsDir": self._env_cache.get("slsDir", ""),
                "cdnHost": self._env_cache.get("cdnHost", ""),
                "workDir": _work_dir(),
                "pythonVersion": sys.version.split()[0],
+               "aesBackend": aes_backend,
                "engineError": _ENGINE_ERROR,
                "probing": False}
         if engine_ok and not self._env_cache.get("probing"):
@@ -600,9 +635,9 @@ class Plugin:
             decky.logger.exception("list_installed failed")
             return {"ok": False, "message": str(exc), "items": []}
 
-    # ---------------- 全库扫描 + 登记 + 版本固定 ----------------
+    # ---------------- 全库扫描 + 版本固定 ----------------
     async def list_all_games(self) -> dict:
-        """全库扫描（含 Steam 自装 / 仅快速卸载的游戏），标注授权状态。"""
+        """全库扫描（含 Steam 自装游戏），标注版本固定（pinned）状态。"""
         if not _ensure_engine():
             return {"ok": False, "message": _ENGINE_ERROR, "items": []}
         try:
@@ -621,32 +656,6 @@ class Plugin:
         except Exception as exc:
             decky.logger.exception("list_all_games failed")
             return {"ok": False, "message": str(exc), "items": []}
-
-    async def register_game(self, app_id: str, pin: bool = True) -> dict:
-        """登记库里已有的游戏（补授权 + 库登记 + 可选版本锁）。"""
-        if not _ensure_engine():
-            return {"ok": False, "message": _ENGINE_ERROR}
-        try:
-            report = await asyncio.to_thread(
-                register.register_game, str(app_id).strip(), None, None,
-                bool(pin))
-            return {"ok": True, "report": report.describe(),
-                    "warnings": report.warnings}
-        except Exception as exc:
-            decky.logger.exception("register_game failed")
-            return {"ok": False, "message": str(exc)}
-
-    async def unregister_game(self, app_id: str) -> dict:
-        """撤销登记（移除授权与版本锁，文件/ACF 保留）。"""
-        if not _ensure_engine():
-            return {"ok": False, "message": _ENGINE_ERROR}
-        try:
-            report = await asyncio.to_thread(
-                register.unregister_game, str(app_id).strip())
-            return {"ok": True, "report": report.describe()}
-        except Exception as exc:
-            decky.logger.exception("unregister_game failed")
-            return {"ok": False, "message": str(exc)}
 
     async def pin_manifests(self, app_id: str, pinned: bool = True) -> dict:
         """固定（true）/解除（false）版本锁。固定会清残留 manifest。"""

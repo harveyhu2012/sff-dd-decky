@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  cancelJob, getEnvironment, getJobs, listInstalled,
+  cancelJob, getEnvironment, getJobs,
 } from "../backend";
 import type {
-  Environment, InstalledGame, JobSnapshot,
+  Environment, JobSnapshot,
 } from "./types";
 
 // SFF: 轻量轮询 store。原上游的 localStorage + CustomEvent 队列模型换掉：
@@ -80,13 +80,6 @@ export function useJobs(): [JobSnapshot[], () => void, string] {
   void loading;
 
   return [jobs, busy ? refreshIdle : refresh, error];
-}
-
-export function useInstalled(): [InstalledGame[], () => void, string] {
-  const [value, refresh, loading, error] = usePolling<{ items?: InstalledGame[] }>(
-    () => listInstalled(), 20000);
-  void loading;
-  return [value?.items ?? [], refresh, error];
 }
 
 // 通用轮询（列表页用：数据 + 刷新 + loading + 错误文本）

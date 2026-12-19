@@ -86,7 +86,7 @@ export const probeCdn = callable<
   [], { ok: boolean; host: string; probing?: boolean; message?: string }
 >("probe_cdn");
 
-// 全库扫描 / 登记 / 版本固定
+// 全库扫描 / 版本固定
 export interface AllGameItem {
   appid: string;
   name: string;
@@ -94,9 +94,8 @@ export interface AllGameItem {
   library_index: number | null;
   size_on_disk: number;
   files_present: boolean;
-  authorized: boolean;
+  pinned: boolean; // 该游戏各 depot 是否已在 config.yaml 的 ManifestIds 锁定
   buildid: string;
-  installed?: boolean; // false = AdditionalApps 孤儿登记（无 ACF）
 }
 
 export interface RegisterResult {
@@ -109,12 +108,6 @@ export interface RegisterResult {
 export const listAllGames = callable<
   [], { ok: boolean; message?: string; items?: AllGameItem[] }
 >("list_all_games");
-export const registerGame = callable<
-  [appId: string, pin: boolean], RegisterResult
->("register_game");
-export const unregisterGame = callable<
-  [appId: string], RegisterResult
->("unregister_game");
 export const pinManifests = callable<
   [appId: string, pinned: boolean], RegisterResult
 >("pin_manifests");

@@ -1,7 +1,7 @@
 import { DialogButton, ConfirmModal, Menu, MenuItem, showModal, showContextMenu } from "@decky/ui";
 import { FaFolderOpen } from "react-icons/fa";
 import {
-  listAllGames, registerGame, startUninstall, unregisterGame, pinManifests,
+  listAllGames, pinManifests, startUninstall,
 } from "../../backend";
 import type { AllGameItem } from "../../backend";
 import { formatBytes, usePollingAny } from "../../lib/store";
@@ -9,16 +9,16 @@ import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } 
 import { GameArt } from "../ui/GameArt";
 
 // SFF: 已装页——全库扫描单列表（不做分页筛选，状态用标签内联说明）。
-// 无授权的游戏排在后面。A 键菜单按状态提供操作；
-// 危险操作走 ConfirmModal（默认焦点取消）。
+// 授权由 slssteam 的 auto-apps.lua 自动完成，这里只展示版本固定状态；
+// A 键菜单提供固定/解除固定、卸载与彻底清理；危险操作走 ConfirmModal（默认焦点取消）。
 
 function confirm(game: AllGameItem, deep: boolean) {
   showModal(
     <ConfirmModal
       strTitle={(deep ? "彻底清理" : "卸载") + "「" + (game.name || game.appid) + "」？"}
       strDescription={deep
-        ? "将删除：游戏文件、ACF、三处 depotcache、授权与库登记、下载缓存。Proton 前缀（存档）默认保留。此操作不可撤销。"
-        : "仅摘除授权与库登记，游戏文件保留在磁盘上。"}
+        ? "将删除：游戏文件、ACF、三处 depotcache、ManifestIds 版本锁、库登记、下载缓存。Proton 前缀（存档）默认保留。此操作不可撤销。"
+        : "将删除 ACF、库登记与 ManifestIds 版本锁，游戏文件保留在磁盘上；重启 Steam 后该游戏会从库中消失。"}
       strOKButtonText={deep ? "彻底清理" : "卸载"}
       strCancelButtonText="取消"
       bDestructiveWarning={true}
@@ -41,61 +41,34 @@ function showReport(title: string, lines: string[], warnings?: string[]) {
 }
 
 function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarget) {
-  const items = [];
-  if (!game.authorized) {
-    items.push(
-      <MenuItem key="reg" onSelected={() => {
-        void registerGame(game.appid, true).then((r) => {
-          refresh();
-          if (r.ok && r.report) showReport("登记完成", r.report, r.warnings);
-          else if (!r.ok) showReport("登记失败", [r.message ?? ""]);
-        });
-      }}>
-        登记（安装授权 + 固定当前版本）
-      </MenuItem>,
-    );
-  } else {
-    items.push(
-      <MenuItem key="unreg" onSelected={() => {
-        void unregisterGame(game.appid).then((r) => {
-          refresh();
-          if (r.ok && r.report) showReport("已撤销登记", r.report);
-          else if (!r.ok) showReport("撤销失败", [r.message ?? ""]);
-        });
-      }}>
-        撤销登记（移除授权，保留文件）
-      </MenuItem>,
-      <MenuItem key="unpin" onSelected={() => {
-        void pinManifests(game.appid, false).then((r) => {
-          refresh();
-          if (r.ok && r.report) showReport("已解除版本固定", r.report);
-          else if (!r.ok) showReport("解除失败", [r.message ?? ""]);
-        });
-      }}>
-        解除版本固定
-      </MenuItem>,
-      <MenuItem key="pin" onSelected={() => {
-        void pinManifests(game.appid, true).then((r) => {
-          refresh();
-          if (r.ok && r.report) showReport("已固定版本", r.report, r.warnings);
-          else if (!r.ok) showReport("固定失败", [r.message ?? ""]);
-        });
-      }}>
-        固定版本（恢复版本锁 + 清残留）
-      </MenuItem>,
-    );
-  }
-  items.push(
+  const items = [
+    <MenuItem key="unpin" onSelected={() => {
+      void pinManifests(game.appid, false).then((r) => {
+        refresh();
+        if (r.ok && r.report) showReport("已解除版本固定", r.report);
+        else if (!r.ok) showReport("解除失败", [r.message ?? ""]);
+      });
+    }}>
+      解除版本固定
+    </MenuItem>,
+    <MenuItem key="pin" onSelected={() => {
+      void pinManifests(game.appid, true).then((r) => {
+        refresh();
+        if (r.ok && r.report) showReport("已固定版本", r.report, r.warnings);
+        else if (!r.ok) showReport("固定失败", [r.message ?? ""]);
+      });
+    }}>
+      固定版本（写入版本锁 + 清残留）
+    </MenuItem>,
     <MenuItem key="un" onSelected={() => confirm(game, false)}>卸载（保留游戏文件）</MenuItem>,
     <MenuItem key="deep" tone="destructive" onSelected={() => confirm(game, true)}>
       彻底清理（删除全部文件）
     </MenuItem>,
-  );
+  ];
   showContextMenu(<Menu label={game.name || ("AppID " + game.appid)}>{items}</Menu>, target);
 }
 
 function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) {
-  const orphan = game.installed === false; // AdditionalApps 孤儿登记（无 ACF）
   return (
     <DialogButton
       className="mdl-btn mdl-row"
@@ -108,13 +81,10 @@ function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) 
           {game.name || game.appid}
         </div>
         <Row style={{ flexWrap: "wrap", gap: 4 }}>
-          {orphan ? <ToneTag tone="queued" label="未安装" /> : null}
-          <ToneTag tone={game.authorized ? "files_ok" : "cancelled"}
-            label={game.authorized ? "已授权" : "无授权"} />
-          {!orphan ? (
-            <ToneTag tone={game.files_present ? "files_ok" : "files_missing"}
-              label={game.files_present ? "文件完好" : "文件缺失"} />
-          ) : null}
+          <ToneTag tone={game.pinned ? "files_ok" : "cancelled"}
+            label={game.pinned ? "已固定版本" : "未固定版本"} />
+          <ToneTag tone={game.files_present ? "files_ok" : "files_missing"}
+            label={game.files_present ? "文件完好" : "文件缺失"} />
           {game.size_on_disk > 0 ? <Tag>{formatBytes(game.size_on_disk)}</Tag> : null}
         </Row>
         <Muted style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -131,7 +101,7 @@ export function LibraryPage() {
     () => listAllGames(), 15000);
   const games = (data?.items ?? [])
     .slice()
-    .sort((a, b) => Number(a.authorized) - Number(b.authorized)); // 无授权排后
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned)); // 已固定版本的排前
 
   return (
     <div style={{ padding: "4px 20px" }}>

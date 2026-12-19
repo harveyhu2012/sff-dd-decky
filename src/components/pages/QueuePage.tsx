@@ -65,7 +65,9 @@ function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
           <Tag>{kindLabel}</Tag>
           {job.bytesTotal > 0 ? <Tag>{formatBytes(job.bytesDone)} / {formatBytes(job.bytesTotal)}</Tag> : null}
         </Row>
-        <Muted style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+        {/* 报错常常是两行（"下载未完成…：\n depot x: 原因"），以前单行省略
+            把第二行原因整个截掉了 —— 改成最多 4 行 pre-wrap 显示 */}
+        <Muted style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 76, overflow: "hidden" }}>
           {job.error || job.phase || "…"}
         </Muted>
       </Column>
