@@ -179,6 +179,25 @@ export interface LuaDlcSummary {
   gids: number;
 }
 
+// lua 配套的本地 manifest（同目录散放 / zip 内）——只在本次安装用
+export interface LuaLocalManifestItem {
+  depotId: string;
+  gid: string;
+  file: string;
+  from?: string;
+  appid?: string;
+}
+
+export interface LuaLocalManifests {
+  sources?: string[];
+  found?: number;
+  matched?: LuaLocalManifestItem[];
+  invalid?: { file: string; reason: string }[];
+  wouldPin?: LuaLocalManifestItem[];
+  conflicts?: { depotId: string; gids: string[]; files: string[] }[];
+  warnings?: string[];
+}
+
 export interface LuaPreviewResponse {
   ok: boolean;
   message?: string;
@@ -191,6 +210,7 @@ export interface LuaPreviewResponse {
   appids?: string[];
   depots?: LuaDepotSummary[];
   dlcs?: LuaDlcSummary[];
+  localManifests?: LuaLocalManifests;
   warnings?: string[];
 }
 
@@ -203,16 +223,20 @@ export interface LuaImportResponse {
   gidsCount?: number;
   tokensCount?: number;
   dlcs?: string[];
+  localManifests?: LuaLocalManifests;
   warnings?: string[];
 }
 
-// 自动扫描下载目录里的 .lua 文件（避免手输路径）
+// 自动扫描下载目录里的 lua / 含 lua 的 zip（避免手输路径）
 export interface LuaFileItem {
   path: string;
   name: string;
   size: number;
   mtime: number;
   appid: string;
+  kind?: string;
+  luaName?: string;
+  manifestCount?: number;
 }
 
 export interface LuaFileListResponse {

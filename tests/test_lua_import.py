@@ -5,11 +5,14 @@ stub decky 模块，不需要 Decky 环境；lua 解析直接用 sff-droiddeck �
 """
 
 import asyncio
+import io
 import os
+import struct
 import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -37,6 +40,8 @@ if str(_WORKSPACE / "sff-droiddeck") not in sys.path:
     sys.path.insert(0, str(_WORKSPACE / "sff-droiddeck"))
 from sff_dd import appinfo as engine_appinfo  # noqa: E402
 from sff_dd import lua_parse  # noqa: E402
+from sff_dd import manifest as engine_manifest  # noqa: E402
+from sff_dd import manifest_sources as engine_manifest_sources  # noqa: E402
 
 KEY_A = "a1" * 32
 KEY_B = "b2" * 32
@@ -94,6 +99,62 @@ _FAKE_APPS = {
 }
 
 
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _f_varint(num, val):
+    return _varint((num << 3) | 0) + _varint(val)
+
+
+def _f_bytes(num, data):
+    return _varint((num << 3) | 2) + _varint(len(data)) + data
+
+
+def make_manifest(depot_id, gid, cb_disk_original=1024):
+    """构造一个校验能过的最小 manifest（zip 包裹，同引擎测试夹具）。"""
+    m = engine_manifest
+    metadata = (_f_varint(m.META_DEPOT_ID, int(depot_id))
+                + _f_varint(m.META_GID, int(gid))
+                + _f_varint(m.META_FILE_NAMES_ENCRYPTED, 0)
+                + _f_varint(m.META_CB_DISK_ORIGINAL, int(cb_disk_original)))
+    sha = bytes(range(20))
+    chunk = _f_bytes(1, sha) + _f_varint(3, 0) + _f_varint(4, 1024)
+    mapping = (_f_bytes(1, b"Game.exe")
+               + _f_varint(2, 1024)
+               + _f_varint(3, 0)
+               + _f_bytes(5, sha)
+               + _f_bytes(6, chunk))
+    payload = _f_bytes(1, mapping)
+    blob = struct.pack("<II", m.PAYLOAD_MAGIC, len(payload)) + payload
+    blob += struct.pack("<II", m.METADATA_MAGIC, len(metadata)) + metadata
+    sig = b"SIGNATURE"
+    blob += struct.pack("<II", m.SIGNATURE_MAGIC, len(sig)) + sig
+    blob += struct.pack("<I", m.END_MAGIC)
+    bio = io.BytesIO()
+    with zipfile.ZipFile(bio, "w") as zf:
+        zf.writestr("z", blob)
+    return bio.getvalue()
+
+
+def make_zip(path, entries):
+    """写一个 zip；entries = {zip 内路径: bytes / str}。返回路径字符串。"""
+    with zipfile.ZipFile(str(path), "w") as zf:
+        for name, data in entries.items():
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            zf.writestr(name, data)
+    return str(path)
+
+
 def fake_fetch_info(app_id, timeout=40):
     app_id = str(app_id)
     if app_id in _FAKE_APPS:
@@ -134,7 +195,7 @@ class UserKeysTest(unittest.TestCase):
 
     def test_missing_file_returns_empty(self):
         self.assertEqual(main.load_userkeys(self.path),
-                         {"keys": {}, "pins": {}, "dlcs": {}})
+                         {"keys": {}, "pins": {}, "dlcs": {}, "sources": {}})
 
     def test_merge_added_updated_and_pins(self):
         added, updated, saved = main.merge_user_keys(
@@ -231,6 +292,26 @@ class LuaScanTest(unittest.TestCase):
         self.assertEqual(resp["files"][0]["name"], "1.lua")
         self.assertEqual(resp["dirs"], ["/d"])
 
+    def test_scan_lists_zip_with_lua_only(self):
+        """zip 只读中央目录：含 lua 的列出（带 luaName / manifestCount），纯 manifest zip 不列。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_zip(root / "4150720.zip", {
+                "4150720.lua": DLC_LUA,
+                "4150721_9001.manifest": make_manifest(4150721, 9001),
+            })
+            make_zip(root / "only_manifests.zip", {
+                "4150721_9001.manifest": make_manifest(4150721, 9001),
+            })
+            result = main.find_lua_files(dirs=[td])
+            names = [f["name"] for f in result["files"]]
+            self.assertEqual(names, ["4150720.zip"])
+            item = result["files"][0]
+            self.assertEqual(item["kind"], "zip")
+            self.assertEqual(item["luaName"], "4150720.lua")
+            self.assertEqual(item["manifestCount"], 1)
+            self.assertEqual(item["appid"], "4150720")
+
 
 class LuaRpcTest(unittest.TestCase):
     def setUp(self):
@@ -249,6 +330,8 @@ class LuaRpcTest(unittest.TestCase):
                 types.SimpleNamespace(
                     fetch_info=fake_fetch_info,
                     plan_depots=engine_appinfo.plan_depots)),
+            mock.patch.object(main, "manifest_sources",
+                              engine_manifest_sources),
         ]
         for p in self._patches:
             p.start()
@@ -352,6 +435,147 @@ class LuaRpcTest(unittest.TestCase):
         self.assertEqual(calls[0][1]["gids"], {"4150721": "9001"})
         self.assertEqual(calls[1][1]["gids"], {"5614661": "9002"})
         self.assertTrue(any("[DLC]" in line for line in job.logs))
+
+
+class LuaLocalManifestTest(unittest.TestCase):
+    """lua 配套本地 manifest：①散放 ②同包 zip ③lua 散放 + 同目录 manifest zip。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._orig_runtime = main.decky.DECKY_PLUGIN_RUNTIME_DIR
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._td.name
+        self.dir = Path(self._td.name) / "dl"
+        self.dir.mkdir()
+        self.plugin = main.Plugin()
+        self._patches = [
+            mock.patch.object(main, "_ensure_engine", return_value=True),
+            mock.patch.object(main, "lua_parse", lua_parse),
+            mock.patch.object(main, "depotkeys",
+                              types.SimpleNamespace(get_key=lambda _d: "")),
+            mock.patch.object(
+                main, "appinfo",
+                types.SimpleNamespace(
+                    fetch_info=fake_fetch_info,
+                    plan_depots=engine_appinfo.plan_depots)),
+            mock.patch.object(main, "manifest_sources",
+                              engine_manifest_sources),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._orig_runtime
+        self._td.cleanup()
+
+    def test_scattered_lua_and_manifest_dir(self):
+        lua = self.dir / "4150720.lua"
+        lua.write_text(DLC_LUA, encoding="utf-8")
+        (self.dir / "4150721_9001.manifest").write_bytes(
+            make_manifest(4150721, 9001))
+        preview = asyncio.run(self.plugin.preview_lua(path=str(lua)))
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["appid"], "4150720")
+        lm = preview["localManifests"]
+        self.assertEqual(lm["found"], 1)
+        self.assertEqual(len(lm["matched"]), 1)
+        self.assertEqual(lm["matched"][0]["depotId"], "4150721")
+        self.assertEqual(lm["matched"][0]["gid"], "9001")
+        self.assertEqual(lm["matched"][0]["from"], "dir")
+        self.assertIn("dir:" + str(self.dir), lm["sources"])
+        result = asyncio.run(self.plugin.import_lua(path=str(lua)))
+        self.assertTrue(result["ok"])
+        data = main.load_userkeys()
+        self.assertEqual(data["sources"]["4150720"]["dir"], str(self.dir))
+        self.assertEqual(data["sources"]["5614660"]["dir"], str(self.dir))
+
+    def test_lua_plus_manifest_zip(self):
+        lua = self.dir / "4150720.lua"
+        lua.write_text(DLC_LUA, encoding="utf-8")
+        make_zip(self.dir / "4150720_manifests.zip", {
+            "4150721_9001.manifest": make_manifest(4150721, 9001),
+            "5614661_9002.manifest": make_manifest(5614661, 9002),
+        })
+        preview = asyncio.run(self.plugin.preview_lua(path=str(lua)))
+        lm = preview["localManifests"]
+        self.assertEqual(lm["found"], 2)
+        by_depot = {m["depotId"]: m for m in lm["matched"]}
+        self.assertEqual(by_depot["4150721"]["from"], "zip")
+        self.assertEqual(by_depot["5614661"]["from"], "zip")
+        self.assertTrue(any(s.startswith("zip:") for s in lm["sources"]))
+
+    def test_zip_contains_lua_and_manifest(self):
+        zp = make_zip(self.dir / "4150720.zip", {
+            "Game/4150720.lua": DLC_LUA,
+            "Game/4150721_9001.manifest": make_manifest(4150721, 9001),
+        })
+        preview = asyncio.run(self.plugin.preview_lua(path=zp))
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["appid"], "4150720")
+        self.assertEqual(preview["filename"], "4150720.lua")
+        lm = preview["localManifests"]
+        self.assertEqual(lm["matched"][0]["from"], "zip")
+        self.assertIn("zip:" + zp, lm["sources"])
+        result = asyncio.run(self.plugin.import_lua(path=zp))
+        self.assertTrue(result["ok"])
+        data = main.load_userkeys()
+        self.assertEqual(data["sources"]["4150720"]["zip"], zp)
+
+    def test_auto_pin_from_single_local_manifest(self):
+        """lua 没写 setManifestid，但同 depot 只有一个 gid 的 manifest → 自动固定。"""
+        lua_text = ('addappid(1234560)\n'
+                    'addappid(1234561, 1, "%s")\n') % KEY_A
+        lua = self.dir / "1234560.lua"
+        lua.write_text(lua_text, encoding="utf-8")
+        (self.dir / "1234561_777.manifest").write_bytes(
+            make_manifest(1234561, 777))
+        preview = asyncio.run(self.plugin.preview_lua(path=str(lua)))
+        lm = preview["localManifests"]
+        self.assertEqual(lm["matched"], [])
+        self.assertEqual(len(lm["wouldPin"]), 1)
+        self.assertEqual(lm["wouldPin"][0]["gid"], "777")
+        result = asyncio.run(self.plugin.import_lua(path=str(lua)))
+        self.assertTrue(result["ok"])
+        data = main.load_userkeys()
+        self.assertEqual(data["pins"]["1234560"], {"1234561": "777"})
+
+    def test_run_install_job_passes_extra_manifest_dirs(self):
+        lua = self.dir / "4150720.lua"
+        lua.write_text(DLC_LUA, encoding="utf-8")
+        asyncio.run(self.plugin.import_lua(path=str(lua)))
+        calls = {}
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls[appid] = kwargs
+                return {"install": None, "download": {}}
+
+        job = _FakeJob("4150720")
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            main._run_install_job(job, "4150720")
+        self.assertIn(str(self.dir), calls["4150720"]["extra_manifest_dirs"])
+
+    def test_prepare_local_manifests_materializes_zip(self):
+        zp = make_zip(self.dir / "4150720.zip", {
+            "4150720.lua": DLC_LUA,
+            "4150721_9001.manifest": make_manifest(4150721, 9001),
+        })
+        asyncio.run(self.plugin.import_lua(path=zp))
+        work = Path(self._td.name) / "work" / "4150720"
+        work.mkdir(parents=True)
+        extra, notes = main._prepare_local_manifests("4150720", str(work))
+        self.assertIn(str(work / "local-manifests"), extra)
+        self.assertTrue(
+            (work / "local-manifests" / "4150721_9001.manifest").is_file())
+        self.assertTrue(any("解出" in n for n in notes))
+
+    def test_prepare_local_manifests_empty_without_import(self):
+        extra, notes = main._prepare_local_manifests("999999", self._td.name)
+        self.assertEqual(extra, [])
 
 
 if __name__ == "__main__":

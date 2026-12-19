@@ -199,7 +199,12 @@ export function DownloaderPage() {
         return;
       }
       const dlcNote = (resp.dlcs ?? []).length ? "，DLC " + (resp.dlcs ?? []).length + " 个将跟随独立安装" : "";
-      setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个" + dlcNote + "。开始下载…");
+      const lm = resp.localManifests;
+      const lmNote = lm && (((lm.matched ?? []).length) || ((lm.wouldPin ?? []).length))
+        ? "，本地 manifest 命中 " + (lm.matched ?? []).length + " 个"
+          + ((lm.wouldPin ?? []).length ? "（另固定 " + (lm.wouldPin ?? []).length + " 个）" : "")
+        : "";
+      setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个" + dlcNote + lmNote + "。开始下载…");
       const started = await startInstall(appId, "");
       if (started.ok) {
         openTab("queue");
@@ -250,7 +255,7 @@ export function DownloaderPage() {
             <ActionButton onClick={() => void doScanLua()} disabled={luaScanBusy}>
               {luaScanBusy ? <FaSyncAlt className="mdl-spin" /> : <FaSearch />} 扫描下载目录
             </ActionButton>
-            {luaFiles.length > 0 ? <Muted>找到 {luaFiles.length} 个 .lua（点文件名直接解析）</Muted> : null}
+            {luaFiles.length > 0 ? <Muted>找到 {luaFiles.length} 个候选（lua / 含 lua 的 zip，点名字直接解析）</Muted> : null}
           </Row>
           {luaScanMsg ? <Muted style={{ color: "#f5a623" }}>{luaScanMsg}</Muted> : null}
           {luaFiles.length > 0 ? (
@@ -258,7 +263,10 @@ export function DownloaderPage() {
               {luaFiles.map((f) => (
                 <Chip
                   key={f.path}
-                  label={f.name + (f.appid ? " · " + f.appid : "")}
+                  label={f.name + (f.appid ? " · " + f.appid : "")
+                    + (f.kind === "zip"
+                      ? "（zip" + (f.manifestCount ? " · " + f.manifestCount + " manifest" : "") + "）"
+                      : "")}
                   selected={luaSelected === f.path}
                   onClick={() => void doPreviewLua(f.path)}
                 />
@@ -268,7 +276,7 @@ export function DownloaderPage() {
           <Row style={{ width: "100%" }}>
             <Focusable style={{ flex: 1 }}>
               <TextField
-                placeholder="或手动填路径，如 /sdcard/Download/1234560.lua"
+                placeholder="或手动填路径，如 /sdcard/Download/1234560.lua（也支持含 lua 的 zip）"
                 value={luaPath}
                 onChange={(e) => { setLuaPath(e.target.value); setLuaSelected(""); }}
               />
@@ -310,6 +318,36 @@ export function DownloaderPage() {
                 <Muted key={d.depotId}>
                   depot {d.depotId}：{d.hasKey ? (d.keyKnown ? "key 已有" : "key 新增") : "无 key"}
                   {d.gid ? "，gid " + d.gid : ""}
+                </Muted>
+              ))}
+              {(luaPreview.localManifests?.matched ?? []).length > 0
+                || (luaPreview.localManifests?.wouldPin ?? []).length > 0
+                || (luaPreview.localManifests?.conflicts ?? []).length > 0 ? (
+                <Row style={{ flexWrap: "wrap", gap: 6 }}>
+                  <Tag color={(luaPreview.localManifests?.matched ?? []).length > 0 ? "#5cba47" : undefined}>
+                    本地 manifest 命中 {(luaPreview.localManifests?.matched ?? []).length}/{(luaPreview.localManifests?.found ?? 0)}
+                  </Tag>
+                  {(luaPreview.localManifests?.wouldPin ?? []).map((wp) => (
+                    <Tag key={"pin-" + wp.depotId} color="#f5a623">
+                      将固定 {wp.depotId} → gid {wp.gid}
+                    </Tag>
+                  ))}
+                  {(luaPreview.localManifests?.conflicts ?? []).map((cf) => (
+                    <Tag key={"cf-" + cf.depotId} color="#e05a5a">
+                      冲突 {cf.depotId}（{cf.gids.length} 个 gid）
+                    </Tag>
+                  ))}
+                </Row>
+              ) : null}
+              {(luaPreview.localManifests?.matched ?? []).slice(0, 8).map((m) => (
+                <Muted key={"lm-" + m.depotId + "-" + m.gid}>
+                  本地 manifest：depot {m.depotId} gid {m.gid}（{m.from === "zip" ? "zip 内" : "同目录"}）
+                  {m.file ? " · " + m.file : ""}
+                </Muted>
+              ))}
+              {(luaPreview.localManifests?.invalid ?? []).slice(0, 4).map((inv) => (
+                <Muted key={"inv-" + inv.file} style={{ color: "#f5a623" }}>
+                  本地 manifest 无效：{inv.file}（{inv.reason}）
                 </Muted>
               ))}
               {(luaPreview.warnings ?? []).map((w, i) => (

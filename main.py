@@ -13,8 +13,10 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import decky
@@ -39,7 +41,7 @@ _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝�
 _engine_loaded = False
 
 appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
-lua_parse = None
+lua_parse = manifest_sources = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 
@@ -52,7 +54,7 @@ def _ensure_engine():
     """
     global _engine_loaded, _ENGINE_ERROR
     global appinfo, cdn, chunk_dl, deep_clean, depotkeys, installer, register
-    global lua_parse
+    global lua_parse, manifest_sources
     global sff_library, sff_manifest, manifest_ids, pipeline
     global storesearch, uninstaller
     if _engine_loaded:
@@ -77,7 +79,8 @@ def _ensure_engine():
         try:
             from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, depotkeys,
                                 installer, library as sff_library, lua_parse,
-                                manifest as sff_manifest, manifest_ids, pipeline,
+                                manifest as sff_manifest, manifest_ids,
+                                manifest_sources, pipeline,
                                 register, storesearch, uninstaller)
             _ENGINE_ERROR = ""
             _engine_loaded = True
@@ -92,7 +95,7 @@ def _ensure_engine():
             import traceback as _tb
             _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
             appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
-            lua_parse = None
+            lua_parse = manifest_sources = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
             storesearch = uninstaller = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
@@ -272,14 +275,16 @@ def _userkeys_path():
 
 
 def _empty_userkeys():
-    return {"keys": {}, "pins": {}, "dlcs": {}}
+    return {"keys": {}, "pins": {}, "dlcs": {}, "sources": {}}
 
 
 def load_userkeys(path=None):
     """读取 userkeys.json；缺失/损坏返回空结构。
 
     结构：``{"keys": {depot_id: key}, "pins": {appid: {depot_id: gid}},
-    "dlcs": {parent_appid: [dlc_appid, ...]}}``
+    "dlcs": {parent_appid: [dlc_appid, ...]}, "sources": {appid: {"dir" /
+    "zip": ...}}}``。``sources`` 只记 lua 原件所在位置（同目录 / zip），
+    不存任何 manifest 字节；元件没了就忽略。
     """
     path = path or _userkeys_path()
     try:
@@ -292,11 +297,16 @@ def load_userkeys(path=None):
     keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
     pins = data.get("pins") if isinstance(data.get("pins"), dict) else {}
     dlcs = data.get("dlcs") if isinstance(data.get("dlcs"), dict) else {}
+    sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
     return {"keys": {str(k): str(v) for k, v in keys.items() if v},
             "pins": {str(a): {str(d): str(g) for d, g in (m or {}).items() if g}
                      for a, m in pins.items() if isinstance(m, dict)},
             "dlcs": {str(a): [str(d) for d in (lst or []) if str(d).isdigit()]
-                     for a, lst in dlcs.items() if isinstance(lst, list)}}
+                     for a, lst in dlcs.items() if isinstance(lst, list)},
+            "sources": {str(a): {str(k): str(v)
+                                 for k, v in (src or {}).items() if v}
+                        for a, src in sources.items()
+                        if isinstance(src, dict)}}
 
 
 def save_userkeys(data, path=None):
@@ -314,12 +324,14 @@ def save_userkeys(data, path=None):
 
 
 def merge_user_keys(keys, appid="", gids=None, path=None,
-                    pins_map=None, dlcs=None):
+                    pins_map=None, dlcs=None, sources=None):
     """把 lua 解析结果合并进用户 key 库。
 
     返回 ``(新增 key 数, 更新 key 数, 保存成功)``；``gids`` 非空时同时
     写 ``pins[appid]``（该 appid 的固定版本覆盖）；``pins_map`` 可一次写
-    多个 appid 的 pins（DLC）；``dlcs`` 非 None 时写 ``dlcs[appid]``。
+    多个 appid 的 pins（DLC）；``dlcs`` 非 None 时写 ``dlcs[appid]``；
+    ``sources`` 是 ``{appid: {"dir"/"zip": ...}}``（lua 原件位置，供本次
+    安装找配套 manifest 用；不存 manifest 字节）。
     """
     data = load_userkeys(path)
     old = data["keys"]
@@ -347,6 +359,10 @@ def merge_user_keys(keys, appid="", gids=None, path=None,
                                          for d, g in gmap.items() if g}
     if appid and dlcs is not None:
         data["dlcs"][str(appid)] = [str(d) for d in dlcs if str(d).isdigit()]
+    for app_id, src in (sources or {}).items():
+        if isinstance(src, dict) and src:
+            data["sources"][str(app_id)] = {
+                str(k): str(v) for k, v in src.items() if v}
     saved = save_userkeys(data, path)
     return added, updated, saved
 
@@ -372,7 +388,9 @@ def classify_lua(parsed, target):
     "dlc_info": [{appid, name, installdir, depots, gids}], "warnings": [...]}``；
     父 AppInfo 不可用时退化为「gid 全部按父 app 保存」。
     """
-    out = {"parent_gids": {}, "dlc_gids": {}, "dlc_info": [], "warnings": []}
+    out = {"parent_gids": {}, "dlc_gids": {}, "dlc_info": [],
+           "parent_depots": [], "parent_depot_gids": {},
+           "dlc_depot_gids": {}, "warnings": []}
     gids = {str(k): str(v) for k, v in (parsed.get("gids") or {}).items() if v}
     keys = parsed.get("keys") or {}
     parent_depots = None
@@ -381,6 +399,10 @@ def classify_lua(parsed, target):
         app = appinfo.fetch_info(target)
         plan = appinfo.plan_depots(target, app)
         parent_depots = set(plan["depots"].keys())
+        out["parent_depots"] = sorted(parent_depots)
+        out["parent_depot_gids"] = {
+            str(d): str((info or {}).get("gid") or "")
+            for d, info in (plan.get("depots") or {}).items()}
         raw = str(((app.get("extended") or {}).get("listofdlc")) or "")
         listofdlc = [x.strip() for x in raw.split(",") if x.strip().isdigit()]
     except Exception as exc:
@@ -400,6 +422,8 @@ def classify_lua(parsed, target):
                 "depots": set(dplan["depots"].keys()),
                 "name": dplan.get("name") or "",
                 "installdir": dplan.get("installdir") or "",
+                "gids": {str(d): str((info or {}).get("gid") or "")
+                         for d, info in (dplan.get("depots") or {}).items()},
             }
         except Exception as exc:
             out["warnings"].append("DLC {} 的 AppInfo 不可用：{}".format(dlc_id, exc))
@@ -426,16 +450,123 @@ def classify_lua(parsed, target):
     for d, g in gids.items():
         if d not in parent_depots and d not in claimed:
             out["parent_gids"][d] = g
+    out["dlc_depot_gids"] = {
+        dlc_id: (dlc_depots.get(dlc_id) or {}).get("gids") or {}
+        for dlc_id in out["dlc_gids"]}
     return out
 
 
+# ---------------------------------------------------------------------------
+# lua 配套 manifest（同目录散放 / zip 内）——只在本次安装临时使用，不落库
+# ---------------------------------------------------------------------------
+MANIFEST_NAME_RE = re.compile(r"^(\d+)_(\d+)\.manifest$", re.I)
+ZIP_MAX_ENTRIES = 5000
+ZIP_MAX_LUA_BYTES = 2 * 1024 * 1024
+ZIP_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+
+def _manifest_name_parts(name):
+    """``<depot>_<gid>.manifest`` → ``(depot, gid)``；不是该格式返回 None。"""
+    base = os.path.basename(str(name or "").replace("\\", "/"))
+    m = MANIFEST_NAME_RE.match(base)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _zip_entry_basename(info):
+    """取 zip 条目的 basename；无 UTF-8 标志的按 GBK 兜底（Windows 打的包）。"""
+    name = info.filename
+    if not (info.flag_bits & 0x800):
+        try:
+            name = name.encode("cp437").decode("gbk")
+        except Exception:
+            pass
+    return os.path.basename(name.replace("\\", "/"))
+
+
+def _zip_scan(zip_path):
+    """索引 zip 内的 .lua 与 ``<depot>_<gid>.manifest`` 条目。
+
+    只读中央目录（infolist），不解压任何内容。返回 ``{"ok": bool,
+    "luas": [{entry, file}], "manifests": [{entry, file, depotId, gid,
+    size}], "error": str}``。
+    """
+    try:
+        with zipfile.ZipFile(str(zip_path)) as zf:
+            infos = zf.infolist()
+            if len(infos) > ZIP_MAX_ENTRIES:
+                return {"ok": False, "luas": [], "manifests": [],
+                        "error": "条目过多（{}）".format(len(infos))}
+            luas, manifests = [], []
+            for info in infos:
+                if info.is_dir():
+                    continue
+                base = _zip_entry_basename(info)
+                low = base.lower()
+                if low.endswith(".lua"):
+                    luas.append({"entry": info.filename, "file": base})
+                elif low.endswith(".manifest"):
+                    parts = _manifest_name_parts(base)
+                    if parts:
+                        manifests.append({
+                            "entry": info.filename, "file": base,
+                            "depotId": parts[0], "gid": parts[1],
+                            "size": int(info.file_size or 0)})
+            return {"ok": True, "luas": luas, "manifests": manifests,
+                    "error": ""}
+    except Exception as exc:
+        return {"ok": False, "luas": [], "manifests": [], "error": str(exc)}
+
+
+def _pick_zip_lua(zip_scan_result):
+    """在 zip 的 lua 条目里选一个：优先 ``<appid>.lua``（纯数字名），否则第一个。"""
+    luas = list((zip_scan_result or {}).get("luas") or [])
+    for item in luas:
+        stem = os.path.splitext(item.get("file") or "")[0]
+        if stem.isdigit():
+            return item
+    return luas[0] if luas else None
+
+
+def _is_zip_path(path):
+    """判断路径是不是 zip（按扩展名或 zip 魔数；文件不存在返回 False）。"""
+    if not path:
+        return False
+    if str(path).lower().endswith(".zip"):
+        return True
+    try:
+        return zipfile.is_zipfile(str(path))
+    except OSError:
+        return False
+
+
 def read_lua_source(text="", path=""):
-    """读 lua 内容：优先 ``text``，否则读 ``path`` 指向的本地文件。"""
+    """读 lua 内容：优先 ``text``；``path`` 可为 .lua 或含 lua 的 zip。
+
+    zip 内选 lua 规则见 :func:`_pick_zip_lua`；返回的第二个元素是**lua 自身
+    的文件名**（``parse_lua`` 靠它做 ``<appid>.lua`` → appid 的推断）。
+    """
     if (text or "").strip():
         return str(text), ""
     path = str(path or "").strip()
     if not path:
         raise ValueError("请粘贴 lua 内容或填写设备上的 lua 文件路径")
+    if _is_zip_path(path):
+        scan = _zip_scan(path)
+        if not scan["ok"]:
+            raise ValueError("zip 打不开：{}".format(scan["error"]))
+        if not scan["luas"]:
+            raise ValueError("zip 里没有 .lua 文件")
+        picked = _pick_zip_lua(scan) or scan["luas"][0]
+        try:
+            with zipfile.ZipFile(path) as zf:
+                raw = zf.read(picked["entry"])
+        except RuntimeError as exc:
+            raise ValueError("zip 里的 lua 读取失败（可能带密码）：{}".format(exc))
+        except Exception as exc:
+            raise ValueError("zip 里的 lua 读取失败：{}".format(exc))
+        return raw.decode("utf-8", "ignore"), picked["file"]
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return f.read(), os.path.basename(path)
 
@@ -465,10 +596,12 @@ def _candidate_lua_dirs(dirs=None):
 
 
 def find_lua_files(dirs=None, limit=LUA_SCAN_MAX):
-    """扫描候选目录里的 .lua 文件（按修改时间倒序，最多 ``limit`` 条）。
+    """扫描候选目录里的 .lua 与「含 lua 的 zip」（按修改时间倒序，最多 ``limit`` 条）。
 
     返回 ``{"dirs": [...存在并被扫描的目录...], "files": [{path, name, size,
-    mtime, appid}]}``；``appid`` 只在文件名是纯数字（``<appid>.lua``）时有值。
+    mtime, appid, kind, luaName?, manifestCount?}]}``：``kind`` 为 ``lua`` 或
+    ``zip``；zip 只读中央目录（不解压），不含 .lua 的 zip 不列出。``appid``
+    优先取 zip 内 lua 文件名，其次 zip 文件名里的纯数字。
     """
     found = []
     seen = set()
@@ -486,7 +619,8 @@ def find_lua_files(dirs=None, limit=LUA_SCAN_MAX):
             else:
                 dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for name in filenames:
-                if not name.lower().endswith(".lua"):
+                low = name.lower()
+                if not (low.endswith(".lua") or low.endswith(".zip")):
                     continue
                 path = os.path.join(root, name)
                 if path in seen:
@@ -496,16 +630,273 @@ def find_lua_files(dirs=None, limit=LUA_SCAN_MAX):
                     st = os.stat(path)
                 except OSError:
                     continue
+                if low.endswith(".lua"):
+                    stem = name[:-4]
+                    found.append({
+                        "path": path, "name": name, "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                        "appid": stem if stem.isdigit() else "",
+                        "kind": "lua",
+                    })
+                    continue
+                # .zip：只读中央目录，看里面有没有 lua（lua+manifest 同包）
+                scan = _zip_scan(path)
+                if not scan["ok"] or not scan["luas"]:
+                    continue
+                picked = _pick_zip_lua(scan) or scan["luas"][0]
+                lua_file = picked.get("file") or ""
+                lua_stem = os.path.splitext(lua_file)[0]
                 stem = name[:-4]
+                appid = (lua_stem if lua_stem.isdigit()
+                         else (stem if stem.isdigit() else ""))
                 found.append({
-                    "path": path,
-                    "name": name,
-                    "size": st.st_size,
-                    "mtime": int(st.st_mtime),
-                    "appid": stem if stem.isdigit() else "",
+                    "path": path, "name": name, "size": st.st_size,
+                    "mtime": int(st.st_mtime), "appid": appid,
+                    "kind": "zip", "luaName": lua_file,
+                    "manifestCount": len(scan["manifests"]),
                 })
     found.sort(key=lambda item: item["mtime"], reverse=True)
     return {"dirs": used_dirs, "files": found[:max(1, int(limit))]}
+
+
+def _validate_local_entry(entry, depot_id, gid):
+    """读一个本地 manifest 条目并校验；返回 ``(ok, reason)``。"""
+    if manifest_sources is None:
+        return False, "manifest 校验模块未加载"
+    size = int(entry.get("size") or 0)
+    if size > ZIP_MAX_MANIFEST_BYTES:
+        return False, "文件过大（{} 字节）".format(size)
+    try:
+        if entry.get("zip"):
+            with zipfile.ZipFile(str(entry["zip"])) as zf:
+                data = zf.read(entry["entry"])
+        else:
+            with open(str(entry["path"]), "rb") as fh:
+                data = fh.read(ZIP_MAX_MANIFEST_BYTES + 1)
+    except Exception as exc:
+        return False, str(exc)
+    if len(data) > ZIP_MAX_MANIFEST_BYTES:
+        return False, "文件过大"
+    try:
+        manifest_sources.validate_manifest_bytes(data, str(depot_id), str(gid))
+    except Exception as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def _collect_local_manifest_entries(lua_path, out):
+    """列出 lua 配套的 manifest 候选条目（同目录散放 + 同目录 zip / 同包 zip）。"""
+    entries = []
+    if _is_zip_path(lua_path):
+        scan = _zip_scan(lua_path)
+        if not scan["ok"]:
+            out["warnings"].append("zip {} 读取失败：{}".format(
+                os.path.basename(str(lua_path)), scan["error"]))
+            return entries
+        out["sources"].append("zip:" + str(lua_path))
+        for m in scan["manifests"]:
+            entries.append({"depotId": m["depotId"], "gid": m["gid"],
+                            "file": m["file"], "zip": str(lua_path),
+                            "entry": m["entry"], "size": m["size"]})
+        return entries
+    lua_dir = os.path.dirname(os.path.abspath(str(lua_path)))
+    if not os.path.isdir(lua_dir):
+        out["warnings"].append("lua 所在目录不存在：{}".format(lua_dir))
+        return entries
+    out["sources"].append("dir:" + lua_dir)
+    zips = []
+    try:
+        with os.scandir(lua_dir) as it:
+            for item in it:
+                if not item.is_file():
+                    continue
+                low = item.name.lower()
+                if low.endswith(".manifest"):
+                    parts = _manifest_name_parts(item.name)
+                    if not parts:
+                        continue
+                    try:
+                        size = item.stat().st_size
+                    except OSError:
+                        size = 0
+                    entries.append({"depotId": parts[0], "gid": parts[1],
+                                    "file": item.name, "path": item.path,
+                                    "size": size})
+                elif low.endswith(".zip"):
+                    zips.append(item.path)
+    except OSError as exc:
+        out["warnings"].append("目录读取失败：{}".format(exc))
+    for zp in sorted(zips):
+        scan = _zip_scan(zp)
+        if not scan["ok"]:
+            out["warnings"].append("zip {} 读取失败：{}".format(
+                os.path.basename(zp), scan["error"]))
+            continue
+        if not scan["manifests"]:
+            continue
+        out["sources"].append("zip:" + zp)
+        for m in scan["manifests"]:
+            entries.append({"depotId": m["depotId"], "gid": m["gid"],
+                            "file": m["file"], "zip": zp,
+                            "entry": m["entry"], "size": m["size"]})
+    return entries
+
+
+def _scan_local_manifests(parsed, lua_path, target, grouped):
+    """预览用：统计 lua 配套本地 manifest 的命中 / 无效 / 将固定 / 冲突。
+
+    只读校验，不复制、不落盘。规则：文件名 ``<depot>_<gid>.manifest``，且
+    gid 与「lua 的 setManifestid」或「AppInfo public gid」一致才算命中；
+    lua 没 pin 且同 depot 唯一 gid → ``wouldPin``；多个 gid → ``conflicts``。
+    """
+    out = {"sources": [], "found": 0, "matched": [], "invalid": [],
+           "wouldPin": [], "conflicts": [], "warnings": []}
+    path = str(lua_path or "").strip()
+    if not path:
+        return out
+    entries = _collect_local_manifest_entries(path, out)
+    keys = parsed.get("keys") or {}
+    pins = {str(d): str(g) for d, g in (parsed.get("gids") or {}).items() if g}
+    grouped = grouped or {}
+    depot_app = {}
+    appinfo_gid = {}
+    for d, g in (grouped.get("parent_depot_gids") or {}).items():
+        depot_app[str(d)] = str(target)
+        appinfo_gid[str(d)] = str(g)
+    for dlc_id, gmap in (grouped.get("dlc_depot_gids") or {}).items():
+        for d, g in (gmap or {}).items():
+            depot_app[str(d)] = str(dlc_id)
+            appinfo_gid[str(d)] = str(g)
+    for d in list(keys) + list(pins):
+        depot_app.setdefault(str(d), str(target))
+
+    buckets = {}
+    for e in entries:
+        d = e["depotId"]
+        if d not in depot_app:
+            continue  # 与本 app 无关的 manifest（别的游戏的），忽略
+        out["found"] += 1
+        pin_gid = pins.get(d)
+        want = pin_gid or appinfo_gid.get(d) or ""
+        key = "matched" if (want and e["gid"] == want) else "other"
+        buckets.setdefault(d, {}).setdefault(key, []).append(e)
+
+    for d, bucket in sorted(buckets.items()):
+        pin_gid = pins.get(d)
+        matched = bucket.get("matched") or []
+        others = bucket.get("other") or []
+        if matched:
+            used = None
+            for e in matched:
+                ok, why = _validate_local_entry(e, d, e["gid"])
+                if ok:
+                    used = e
+                    break
+                out["invalid"].append({"file": e["file"], "reason": why})
+            if used is not None:
+                out["matched"].append({
+                    "depotId": d, "gid": used["gid"], "file": used["file"],
+                    "from": "zip" if used.get("zip") else "dir",
+                    "appid": depot_app.get(d, "")})
+            continue
+        if not others:
+            continue
+        gids = sorted({e["gid"] for e in others})
+        if pin_gid:
+            out["warnings"].append(
+                "depot {} 固定在 gid {}，但本地只有 gid {} 的 manifest（不自动改）"
+                .format(d, pin_gid, ", ".join(gids)))
+            continue
+        if len(gids) > 1:
+            out["conflicts"].append({
+                "depotId": d, "gids": gids,
+                "files": sorted({e["file"] for e in others})})
+            continue
+        e = others[0]
+        ok, why = _validate_local_entry(e, d, e["gid"])
+        if not ok:
+            out["invalid"].append({"file": e["file"], "reason": why})
+            continue
+        out["wouldPin"].append({
+            "depotId": d, "gid": e["gid"], "file": e["file"],
+            "appid": depot_app.get(d, "")})
+    return out
+
+
+def _prepare_local_manifests(appid, work_dir=None):
+    """准备本次安装的本地 manifest 目录（lua 原件同目录散放 / zip 内）。
+
+    返回 ``(extra_dirs, notes)``：散放的 lua 同目录直接作为额外查找目录；
+    zip 内与 ``pins[appid]`` 匹配的条目临时解到 ``<work>/<appid>/local-manifests``
+    （安装结束随 work 一起删）。找不到原件 → 返回空列表（安装回落网络源）。
+    """
+    data = load_userkeys()
+    src = (data.get("sources") or {}).get(str(appid)) or {}
+    pins = {str(d): str(g)
+            for d, g in ((data.get("pins") or {}).get(str(appid)) or {}).items()}
+    extra, notes = [], []
+    if not src and not pins:
+        return extra, notes
+
+    dirs, zips = [], []
+    if src.get("dir"):
+        dirs.append(str(src["dir"]))
+    if src.get("zip"):
+        zips.append(str(src["zip"]))
+    for d in list(dirs):
+        try:
+            if not os.path.isdir(d):
+                continue
+            with os.scandir(d) as it:
+                for item in it:
+                    if item.is_file() and item.name.lower().endswith(".zip"):
+                        zips.append(item.path)
+        except OSError:
+            pass
+    for d in dirs:
+        if os.path.isdir(d):
+            if d not in extra:
+                extra.append(d)
+        else:
+            notes.append("lua 所在目录不存在：{}".format(d))
+
+    seen_zips = []
+    for z in zips:
+        if z not in seen_zips:
+            seen_zips.append(z)
+    if seen_zips and pins:
+        base_work = work_dir or install_work_dir(appid)
+        out_dir = os.path.join(str(base_work), "local-manifests")
+        wanted = {"{}_{}.manifest".format(d, g).lower()
+                  for d, g in pins.items()}
+        written = 0
+        for zp in seen_zips:
+            scan = _zip_scan(zp)
+            if not scan["ok"]:
+                continue
+            hits = [m for m in scan["manifests"]
+                    if (m["file"] or "").lower() in wanted]
+            if not hits:
+                continue
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                with zipfile.ZipFile(zp) as zf:
+                    for m in hits:
+                        dest = os.path.join(out_dir, m["file"])
+                        if os.path.exists(dest):
+                            continue
+                        if int(m.get("size") or 0) > ZIP_MAX_MANIFEST_BYTES:
+                            continue
+                        with open(dest, "wb") as fh:
+                            fh.write(zf.read(m["entry"]))
+                        written += 1
+            except Exception as exc:
+                notes.append("zip {} 解出失败：{}".format(
+                    os.path.basename(zp), exc))
+        if written:
+            extra.append(out_dir)
+            notes.append("从 zip 临时解出 {} 个 manifest（安装完自动清理）".format(written))
+    return extra, notes
 
 
 # ---------------------------------------------------------------------------
@@ -737,6 +1128,21 @@ def _run_install_job(job, appid):
                               len(overrides.get("gids") or {}))
     except Exception:
         overrides = None
+    # lua 配套 manifest（原件同目录散放 / zip 内）：只在本次安装用，
+    # zip 内条目临时解到 <work>/<appid>/local-manifests（装完随 work 清理）
+    extra_manifest_dirs = []
+    try:
+        extra_manifest_dirs, _notes = _prepare_local_manifests(appid, work_dir)
+        for _note in _notes:
+            job.log("[lua] " + _note)
+        if extra_manifest_dirs:
+            job.log("[lua] 本地 manifest 查找目录：{}".format(
+                ", ".join(extra_manifest_dirs)))
+            decky.logger.info("[安装 %s] 本地 manifest 目录：%s", appid,
+                              ", ".join(extra_manifest_dirs))
+    except Exception as exc:
+        decky.logger.warning("[安装 %s] 本地 manifest 准备失败：%s", appid, exc)
+        extra_manifest_dirs = []
     try:
         result = pipeline.run(
             appid, work_dir,
@@ -744,7 +1150,8 @@ def _run_install_job(job, appid):
             workers=workers,
             download_only=False, apply=True, force=True,
             verify_existing=True, progress=sink, keep_cache=False,
-            lua_overrides=overrides)
+            lua_overrides=overrides,
+            extra_manifest_dirs=extra_manifest_dirs)
     except Exception as exc:
         # 失败原因要落到 PluginLoader.log：以前只有 Job 内存里有
         # （job.log / finish_error），日志文件里啥都看不到，排查只能靠猜。
@@ -781,12 +1188,26 @@ def _run_install_job(job, appid):
             job.log("[DLC] 开始安装 {}".format(dlc_id))
             decky.logger.info("[安装 %s] 开始安装 DLC %s", appid, dlc_id)
             dlc_overrides = lua_overrides_for(dlc_id)
+            dlc_work_dir = install_work_dir(dlc_id)
+            dlc_extra = list(extra_manifest_dirs)
+            try:
+                _more, _more_notes = _prepare_local_manifests(
+                    dlc_id, dlc_work_dir)
+                for _note in _more_notes:
+                    job.log("[lua] " + _note)
+                for _dir in _more:
+                    if _dir not in dlc_extra:
+                        dlc_extra.append(_dir)
+            except Exception as exc:
+                decky.logger.warning("[安装 %s] DLC %s 本地 manifest 准备失败：%s",
+                                     appid, dlc_id, exc)
             pipeline.run(
-                str(dlc_id), install_work_dir(dlc_id),
+                str(dlc_id), dlc_work_dir,
                 steam_root=None, sls_dir=None,
                 workers=workers, download_only=False, apply=True, force=True,
                 verify_existing=True, progress=_job_progress_sink(job),
-                keep_cache=False, lua_overrides=dlc_overrides)
+                keep_cache=False, lua_overrides=dlc_overrides,
+                extra_manifest_dirs=dlc_extra)
             dlc_lines.append("DLC {} 已独立安装".format(dlc_id))
             job.log("[DLC] {} 安装完成".format(dlc_id))
         except Exception as exc:
@@ -1103,6 +1524,17 @@ class Plugin:
             target = parsed.get("appid") or ""
             grouped = (await asyncio.to_thread(classify_lua, parsed, target)
                        if target else {"dlc_info": [], "warnings": []})
+            # lua 配套 manifest（同目录散放 / zip 内）：只读校验，统计命中
+            local_manifests = {"sources": [], "found": 0, "matched": [],
+                               "invalid": [], "wouldPin": [],
+                               "conflicts": [], "warnings": []}
+            if str(path or "").strip():
+                try:
+                    local_manifests = await asyncio.to_thread(
+                        _scan_local_manifests, parsed, path, target, grouped)
+                except Exception as exc:  # 扫描失败不影响预览本身
+                    local_manifests["warnings"].append(
+                        "本地 manifest 扫描失败：{}".format(exc))
             return _json_safe({
                 "ok": True,
                 "appid": target,
@@ -1114,8 +1546,10 @@ class Plugin:
                 "appids": parsed.get("appids") or [],
                 "depots": depots,
                 "dlcs": grouped.get("dlc_info") or [],
+                "localManifests": local_manifests,
                 "warnings": (parsed.get("warnings") or [])
-                            + (grouped.get("warnings") or []),
+                            + (grouped.get("warnings") or [])
+                            + (local_manifests.get("warnings") or []),
             })
         except Exception as exc:
             decky.logger.exception("preview_lua failed")
@@ -1142,19 +1576,57 @@ class Plugin:
             # 按归属拆分：父 app 的 gid 写 pins[父]；DLC 的 gid 写 pins[DLC]，
             # 并记录 dlcs[父] 供安装父游戏后连带独立安装 DLC（不能并入父 ACF）。
             grouped = await asyncio.to_thread(classify_lua, parsed, target)
-            pins_map = {dlc_id: gmap
+            lua_path = str(path or "").strip()
+            local_manifests = {"sources": [], "found": 0, "matched": [],
+                               "invalid": [], "wouldPin": [],
+                               "conflicts": [], "warnings": []}
+            if lua_path:
+                try:
+                    local_manifests = await asyncio.to_thread(
+                        _scan_local_manifests, parsed, lua_path, target, grouped)
+                except Exception as exc:
+                    local_manifests["warnings"].append(
+                        "本地 manifest 扫描失败：{}".format(exc))
+            # wouldPin：lua 没写 setManifestid，但同目录/zip 只有该 depot 一个
+            # gid 的 manifest → 固定到这个版本（等价 lua 的 setManifestid）
+            would_pins = {}
+            for item in (local_manifests.get("wouldPin") or []):
+                owner = str(item.get("appid") or target)
+                would_pins.setdefault(owner, {})[str(item["depotId"])] = str(item["gid"])
+            parent_gids = dict(grouped.get("parent_gids") or {})
+            parent_gids.update(would_pins.get(str(target)) or {})
+            pins_map = {dlc_id: dict(gmap)
                         for dlc_id, gmap in (grouped.get("dlc_gids") or {}).items()
                         if gmap}
+            for owner, gmap in would_pins.items():
+                if owner in (grouped.get("dlc_gids") or {}):
+                    pins_map.setdefault(owner, {}).update(gmap)
             dlc_ids = [str(d) for d in (grouped.get("dlc_gids") or {}).keys()]
+            # 只记 lua 原件位置（同目录 / zip），安装时按它找配套 manifest；
+            # 不存任何 manifest 字节（用一次即走）
+            source_info = {}
+            if lua_path:
+                if _is_zip_path(lua_path):
+                    source_info = {"zip": lua_path}
+                else:
+                    source_info = {"dir": os.path.dirname(os.path.abspath(lua_path))}
+            sources_map = {}
+            if source_info:
+                sources_map[str(target)] = source_info
+                for dlc_id in dlc_ids:
+                    sources_map[str(dlc_id)] = source_info
             added, updated, saved = await asyncio.to_thread(
-                merge_user_keys, parsed["keys"], target,
-                grouped.get("parent_gids") or {}, None, pins_map, dlc_ids)
+                merge_user_keys, parsed["keys"], target, parent_gids, None,
+                pins_map, dlc_ids, sources_map)
             if not saved:
                 return {"ok": False, "message": "用户 key 库保存失败"}
             decky.logger.info(
-                "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d（父 %d / DLC %d 个）",
+                "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d（父 %d / DLC %d 个）"
+                " 本地 manifest 命中 %d / 将固定 %d",
                 target, added, updated, len(parsed["gids"]),
-                len(grouped.get("parent_gids") or {}), len(dlc_ids))
+                len(parent_gids), len(dlc_ids),
+                len(local_manifests.get("matched") or []),
+                len(local_manifests.get("wouldPin") or []))
             return _json_safe({
                 "ok": True,
                 "appid": target,
@@ -1163,8 +1635,10 @@ class Plugin:
                 "gidsCount": len(parsed["gids"]),
                 "tokensCount": len(parsed["tokens"]),
                 "dlcs": dlc_ids,
+                "localManifests": local_manifests,
                 "warnings": (parsed.get("warnings") or [])
-                            + (grouped.get("warnings") or []),
+                            + (grouped.get("warnings") or [])
+                            + (local_manifests.get("warnings") or []),
             })
         except Exception as exc:
             decky.logger.exception("import_lua failed")
