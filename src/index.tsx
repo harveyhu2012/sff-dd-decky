@@ -16,7 +16,9 @@ import { UiStyles } from "./components/ui/primitives";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261219-125144-2719";
+const BUILD_ID = "20261219-125433-8942";
+// 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
+const VERSION = "0.1.1";
 
 const PAGES: PageTab[] = ["downloader", "queue", "library", "settings"];
 
@@ -105,7 +107,7 @@ function SffDeckPage() {
           onClick={() => setTab("settings")} buttonRef={navRef("settings")} />
         <div style={{ flex: 1 }} />
         <div className="mdl-muted" style={{ padding: "8px 8px 0", fontSize: "11px" }}>
-          L1/R1 切换页面 · build {BUILD_ID}
+          L1/R1 切换页面 · v{VERSION} · build {BUILD_ID}
         </div>
       </Focusable>
       <Focusable flow-children="column"

@@ -28,6 +28,21 @@ $rand = Get-Random -Maximum 9999
 $buildId = "$buildId-$rand"
 $out    = Join-Path $parent ("sff-dd-decky-" + $buildId + ".zip")
 
+# SFF: 版本号自动递增（patch +1）——DroidDeck 的 Decky 插件列表读取
+# package.json 的 version 作为显示版本；每次打包自动 +1，不再手动改。
+$pkgPath = Join-Path $src 'package.json'
+$pkgRaw = [System.IO.File]::ReadAllText($pkgPath)
+$verMatch = [regex]::Match($pkgRaw, '"version"\s*:\s*"(\d+)\.(\d+)\.(\d+)"')
+if (-not $verMatch.Success) {
+    Write-Output 'ERROR: package.json 里找不到 x.y.z 形式的 version'
+    exit 1
+}
+$oldVer = $verMatch.Value
+$newVer = '{0}.{1}.{2}' -f $verMatch.Groups[1].Value, $verMatch.Groups[2].Value, ([int]$verMatch.Groups[3].Value + 1)
+$pkgNew = $pkgRaw -replace '"version"\s*:\s*"\d+\.\d+\.\d+"', ('"version": "' + $newVer + '"')
+[System.IO.File]::WriteAllText($pkgPath, $pkgNew, (New-Object System.Text.UTF8Encoding($false)))
+Write-Output ("  版本号递增: {0} -> {1}" -f $oldVer, $newVer)
+
 # ---------------------------------------------------------------
 # 1) 前置校验
 # ---------------------------------------------------------------
@@ -130,6 +145,13 @@ if ($idxNew -eq $idxRaw) {
     Write-Output 'ERROR: 未能替换 index.tsx 里的 BUILD_ID 常量（模式不匹配）'
     exit 1
 }
+# 前端版本号也一起替换（侧栏显示 vX.Y.Z）
+$idxVer = $idxNew -replace 'const VERSION = "[^"]*"', ('const VERSION = "' + $newVer + '"')
+if ($idxVer -eq $idxNew) {
+    Write-Output 'ERROR: 未能替换 index.tsx 里的 VERSION 常量（模式不匹配）'
+    exit 1
+}
+$idxNew = $idxVer
 Set-Content -LiteralPath $idxSrc -Value $idxNew -Encoding UTF8 -NoNewline
 Push-Location $src
 # rollup 会把进度写到 stderr，PS5.1 视非空 stderr 为 NativeCommandError——
