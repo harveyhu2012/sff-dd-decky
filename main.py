@@ -147,6 +147,15 @@ def _work_dir():
     return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "work")
 
 
+def install_work_dir(appid):
+    """每个 appid 独立的工作目录 ``<work>/<appid>``（stage/out 不跨游戏共享）。
+
+    上次失败安装残留的文件只会留在自己的 appid 目录里，不会被下一次安装
+    的 out 盲复制进别的游戏（Slay the Spire 11.59G 事故的根因）。
+    """
+    return os.path.join(_work_dir(), str(appid))
+
+
 def _settings_path():
     """插件设置文件（runtime 目录；插件升级保留）。"""
     return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "settings.json")
@@ -453,7 +462,8 @@ def _run_install_job(job, appid):
     """安装任务体：完整 pipeline（查询→下载→落盘）。"""
     if pipeline is None:
         raise RuntimeError("下载引擎 sff_dd 未随插件分发")
-    work_dir = _work_dir()
+    # 每游戏独立的 <work>/<appid>：失败残留不会污染下一个游戏
+    work_dir = install_work_dir(appid)
     os.makedirs(work_dir, exist_ok=True)
     sink = _job_progress_sink(job)
     job.set_phase("== 开始安装 {} ==".format(appid))
@@ -508,10 +518,12 @@ def _run_uninstall_job(job, appid, deep):
         if deep_clean is None:
             raise RuntimeError("下载引擎 sff_dd 未随插件分发")
         job.set_phase("== 彻底清理 {}（dry_run 预检）==".format(appid))
-        report = deep_clean.clean_one(appid, dry_run=True)
+        report = deep_clean.clean_one(
+            appid, dry_run=True, work_dir=_work_dir())
         job.log(report.describe() if hasattr(report, "describe") else str(report))
         job.set_phase("== 执行彻底清理 {} ==".format(appid))
-        report = deep_clean.clean_one(appid, dry_run=False)
+        report = deep_clean.clean_one(
+            appid, dry_run=False, work_dir=_work_dir())
         job.finish_ok(report.describe() if hasattr(report, "describe") else str(report))
     else:
         if uninstaller is None:

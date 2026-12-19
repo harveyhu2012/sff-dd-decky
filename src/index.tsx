@@ -16,9 +16,9 @@ import { UiStyles } from "./components/ui/primitives";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261219-125433-8942";
+const BUILD_ID = "20261219-130847-8560";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 
 const PAGES: PageTab[] = ["downloader", "queue", "library", "settings"];
 

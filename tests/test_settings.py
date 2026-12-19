@@ -83,6 +83,14 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(main.AUTO_WORKERS_INTERNAL, 12)
         self.assertEqual(main.AUTO_WORKERS_EXTERNAL, 4)
 
+    def test_install_work_dir_isolated_per_appid(self):
+        """每个 appid 的 work 是独立子目录（stage/out 不跨游戏共享）。"""
+        a = main.install_work_dir("1145360")
+        b = main.install_work_dir("646570")
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.endswith("1145360"))
+        self.assertTrue(b.endswith("646570"))
+
 
 if __name__ == "__main__":
     unittest.main()
