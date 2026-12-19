@@ -9,6 +9,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -58,6 +59,35 @@ class TestJob(unittest.TestCase):
         job3.finish_ok("ok")
         self.assertEqual(job3.status, "done")
         self.assertTrue(job3.finished_at > 0)
+
+    def test_speed_from_recent_progress_samples(self):
+        """2 秒内进度从 0 到 4MB → speed = 2MB/s（running 时才有值）。"""
+        job = Job("j", "install", "1")
+        job.status = "running"
+        t = [1000.0]
+        with mock.patch("job_manager.time.time", side_effect=lambda: t[0]):
+            job.set_progress(0, 10 * 1048576)
+            t[0] += 1.0
+            job.set_progress(2 * 1048576, 10 * 1048576)
+            t[0] += 1.0
+            job.set_progress(4 * 1048576, 10 * 1048576)
+            snap = job.snapshot()
+        self.assertEqual(snap["speed"], 2 * 1048576)
+
+    def test_speed_zero_when_not_running_or_stale(self):
+        job = Job("j", "install", "1")
+        t = [1000.0]
+        with mock.patch("job_manager.time.time", side_effect=lambda: t[0]):
+            job.set_progress(0, 1000)
+            t[0] += 1.0
+            job.set_progress(500, 1000)
+            # queued（非 running）→ 不上报速度
+            self.assertEqual(job.snapshot()["speed"], 0)
+            job.status = "running"
+            self.assertGreater(job.snapshot()["speed"], 0)
+            # 窗口内没有新样本（3 秒）→ 归 0
+            t[0] += 5.0
+            self.assertEqual(job.snapshot()["speed"], 0)
 
 
 class TestJobManager(unittest.TestCase):

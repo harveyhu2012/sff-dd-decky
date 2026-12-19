@@ -41,6 +41,7 @@ export interface JobSnapshot {
   phase: string;
   bytesDone: number;
   bytesTotal: number;
+  speed?: number;
   error: string;
   startedAt: number;
   finishedAt: number;

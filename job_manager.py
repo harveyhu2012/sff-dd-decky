@@ -50,6 +50,9 @@ class Job(object):
 
         self._logs = deque(maxlen=MAX_LOG_LINES)
         self._logs_lock = threading.Lock()
+        # 进度样本（time, bytes_done），用于 snapshot 的 speed（字节/秒）
+        self._speed_lock = threading.Lock()
+        self._speed_samples = deque(maxlen=1024)
         self.cancel_event = threading.Event()
 
     # ---- 线程安全的写入（工作线程调用） ----
@@ -73,6 +76,9 @@ class Job(object):
             self.bytes_total = int(total or 0)
         except (TypeError, ValueError):
             self.bytes_total = 0
+        # 记录进度样本（速度 = 最近窗口内的字节增量 / 时间差）
+        with self._speed_lock:
+            self._speed_samples.append((time.time(), self.bytes_done))
 
     def finish_ok(self, message=""):
         self.status = "done"
@@ -98,6 +104,23 @@ class Job(object):
     def cancelled(self):
         return self.cancel_event.is_set()
 
+    def speed(self, window=3.0):
+        """最近 window 秒的平均进度速率（字节/秒）；样本不足返回 0。
+
+        窗口内没有新样本（阶段切换/卡住/已结束）时自然归 0。
+        """
+        now = time.time()
+        with self._speed_lock:
+            samples = list(self._speed_samples)
+        samples = [s for s in samples if now - s[0] <= window]
+        if len(samples) < 2:
+            return 0
+        (t0, b0), (t1, b1) = samples[0], samples[-1]
+        dt = t1 - t0
+        if dt <= 0:
+            return 0
+        return max(0, int((b1 - b0) / dt))
+
     # ---- 快照（前端轮询调用） ----
     def snapshot(self):
         with self._logs_lock:
@@ -115,6 +138,7 @@ class Job(object):
             "startedAt": self.started_at,
             "finishedAt": self.finished_at,
             "cancelled": self.cancelled,
+            "speed": self.speed() if self.status == "running" else 0,
             "logs": logs[-50:],
         }
 

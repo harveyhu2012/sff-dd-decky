@@ -64,6 +64,9 @@ function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
           <ToneTag tone={job.status} />
           <Tag>{kindLabel}</Tag>
           {job.bytesTotal > 0 ? <Tag>{formatBytes(job.bytesDone)} / {formatBytes(job.bytesTotal)}</Tag> : null}
+          {job.status === "running" && (job.speed ?? 0) > 0 ? (
+            <Tag color="#5cba47">{formatBytes(job.speed ?? 0)}/s</Tag>
+          ) : null}
         </Row>
         {/* 报错常常是两行（"下载未完成…：\n depot x: 原因"），以前单行省略
             把第二行原因整个截掉了 —— 改成最多 4 行 pre-wrap 显示 */}
