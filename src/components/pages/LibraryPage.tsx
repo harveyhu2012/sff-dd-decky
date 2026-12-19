@@ -10,19 +10,19 @@ import { GameArt } from "../ui/GameArt";
 
 // SFF: 已装页——全库扫描单列表（不做分页筛选，状态用标签内联说明）。
 // 授权由 slssteam 的 auto-apps.lua 自动完成，这里只展示版本固定状态；
-// A 键菜单提供固定/解除固定、卸载与彻底清理；危险操作走 ConfirmModal（默认焦点取消）。
+// A 键菜单：固定/取消固定（按当前状态二选一）+ 卸载游戏（彻底清理，
+// 不再管理 config.yaml 的 AdditionalApps，所以没有「保留文件」的普通卸载）。
+// 危险操作走 ConfirmModal（默认焦点取消）。
 
-function confirm(game: AllGameItem, deep: boolean) {
+function confirmUninstall(game: AllGameItem) {
   showModal(
     <ConfirmModal
-      strTitle={(deep ? "彻底清理" : "卸载") + "「" + (game.name || game.appid) + "」？"}
-      strDescription={deep
-        ? "将删除：游戏文件、ACF、三处 depotcache、ManifestIds 版本锁、库登记、下载缓存。Proton 前缀（存档）默认保留。此操作不可撤销。"
-        : "将删除 ACF、库登记与 ManifestIds 版本锁，游戏文件保留在磁盘上；重启 Steam 后该游戏会从库中消失。"}
-      strOKButtonText={deep ? "彻底清理" : "卸载"}
+      strTitle={"卸载游戏「" + (game.name || game.appid) + "」？"}
+      strDescription={"将删除：游戏文件、ACF、三处 depotcache、ManifestIds 版本锁、库登记、下载缓存。Proton 前缀（存档）默认保留。此操作不可撤销。"}
+      strOKButtonText="卸载游戏"
       strCancelButtonText="取消"
       bDestructiveWarning={true}
-      onOK={() => { void startUninstall(game.appid, deep); }}
+      onOK={() => { void startUninstall(game.appid, true); }}
       onCancel={() => undefined}
     />
   );
@@ -41,16 +41,17 @@ function showReport(title: string, lines: string[], warnings?: string[]) {
 }
 
 function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarget) {
-  const items = [
+  const pinItem = game.pinned ? (
     <MenuItem key="unpin" onSelected={() => {
       void pinManifests(game.appid, false).then((r) => {
         refresh();
-        if (r.ok && r.report) showReport("已解除版本固定", r.report);
-        else if (!r.ok) showReport("解除失败", [r.message ?? ""]);
+        if (r.ok && r.report) showReport("已取消固定版本", r.report);
+        else if (!r.ok) showReport("取消固定失败", [r.message ?? ""]);
       });
     }}>
-      解除版本固定
-    </MenuItem>,
+      取消固定版本
+    </MenuItem>
+  ) : (
     <MenuItem key="pin" onSelected={() => {
       void pinManifests(game.appid, true).then((r) => {
         refresh();
@@ -58,11 +59,13 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
         else if (!r.ok) showReport("固定失败", [r.message ?? ""]);
       });
     }}>
-      固定版本（写入版本锁 + 清残留）
-    </MenuItem>,
-    <MenuItem key="un" onSelected={() => confirm(game, false)}>卸载（保留游戏文件）</MenuItem>,
-    <MenuItem key="deep" tone="destructive" onSelected={() => confirm(game, true)}>
-      彻底清理（删除全部文件）
+      固定版本
+    </MenuItem>
+  );
+  const items = [
+    pinItem,
+    <MenuItem key="uninstall" tone="destructive" onSelected={() => confirmUninstall(game)}>
+      卸载游戏
     </MenuItem>,
   ];
   showContextMenu(<Menu label={game.name || ("AppID " + game.appid)}>{items}</Menu>, target);
