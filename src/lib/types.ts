@@ -55,6 +55,7 @@ export interface Environment {
   workersSetting?: number;
   workersAuto?: number;
   workersChoices?: number[];
+  userKeys?: number;
   pythonVersion?: string;
   engineError?: string;
   probing?: boolean;

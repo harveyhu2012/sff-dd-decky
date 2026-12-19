@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""论坛 lua 导入（用户 key 库 + preview/import RPC）单测。
+
+stub decky 模块，不需要 Decky 环境；lua 解析直接用 sff-droiddeck 的引擎模块。
+"""
+
+import asyncio
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_WORKSPACE = _PLUGIN_ROOT.parent
+
+sys.path.insert(0, str(_PLUGIN_ROOT))
+
+if "decky" not in sys.modules:
+    _stub = types.ModuleType("decky")
+    _stub.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        exception=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+    )
+    _stub.DECKY_PLUGIN_RUNTIME_DIR = tempfile.mkdtemp(prefix="sff-decky-test-")
+    sys.modules["decky"] = _stub
+
+import main  # noqa: E402
+
+# 引擎从 sff-droiddeck 导入（避免命中包内旧副本）
+if str(_WORKSPACE / "sff-droiddeck") not in sys.path:
+    sys.path.insert(0, str(_WORKSPACE / "sff-droiddeck"))
+from sff_dd import lua_parse  # noqa: E402
+
+KEY_A = "a1" * 32
+LUA_TEXT = (
+    "-- Demo Game 1234560\n"
+    "addappid(1234560)\n"
+    'addappid(1234561, 1, "%s")\n'
+    'setManifestid(1234561, "555666777")\n'
+) % KEY_A
+
+
+class _FakeJob(object):
+    def __init__(self, appid="1234560"):
+        self.appid = appid
+        self.cancelled = False
+        self.logs = []
+        self.phases = []
+
+    def set_phase(self, text):
+        self.phases.append(text)
+
+    def log(self, text):
+        self.logs.append(text)
+
+    def set_progress(self, done, total):
+        pass
+
+    def finish_ok(self, message=""):
+        pass
+
+    def snapshot(self):
+        return {"logs": self.logs}
+
+
+class UserKeysTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.path = str(Path(self._td.name) / "userkeys.json")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_missing_file_returns_empty(self):
+        self.assertEqual(main.load_userkeys(self.path),
+                         {"keys": {}, "pins": {}})
+
+    def test_merge_added_updated_and_pins(self):
+        added, updated, saved = main.merge_user_keys(
+            {"1234561": KEY_A.upper()}, "1234560", {"1234561": "555"}, self.path)
+        self.assertEqual((added, updated), (1, 0))
+        self.assertTrue(saved)
+        data = main.load_userkeys(self.path)
+        self.assertEqual(data["keys"], {"1234561": KEY_A})
+        self.assertEqual(data["pins"], {"1234560": {"1234561": "555"}})
+        # 同 key 再导入：不算新增也不算更新
+        added2, updated2, _saved = main.merge_user_keys(
+            {"1234561": KEY_A}, "1234560", {"1234561": "555"}, self.path)
+        self.assertEqual((added2, updated2), (0, 0))
+        # 换 key：算更新
+        added3, updated3, _saved = main.merge_user_keys(
+            {"1234561": "b2" * 32}, "1234560", None, self.path)
+        self.assertEqual((added3, updated3), (0, 1))
+        self.assertEqual(main.load_userkeys(self.path)["keys"]["1234561"],
+                         "b2" * 32)
+
+    def test_lua_overrides_for_reads_keys_and_app_pins(self):
+        main.merge_user_keys({"1234561": KEY_A}, "1234560",
+                             {"1234561": "555"}, self.path)
+        with mock.patch.object(main, "_userkeys_path", return_value=self.path):
+            ov = main.lua_overrides_for("1234560")
+            self.assertEqual(ov["gids"], {"1234561": "555"})
+            self.assertEqual(ov["keys"], {"1234561": KEY_A})
+            other = main.lua_overrides_for("999999")
+            self.assertEqual(other["gids"], {})
+
+    def test_lua_overrides_for_none_when_empty(self):
+        with mock.patch.object(main, "_userkeys_path", return_value=self.path):
+            self.assertIsNone(main.lua_overrides_for("1234560"))
+
+    def test_read_lua_source_text_and_path(self):
+        text, name = main.read_lua_source("addappid(1)", "")
+        self.assertEqual(text, "addappid(1)")
+        self.assertEqual(name, "")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "1234560.lua"
+            p.write_text("addappid(1234560)\n", encoding="utf-8")
+            text2, name2 = main.read_lua_source("", str(p))
+            self.assertIn("1234560", text2)
+            self.assertEqual(name2, "1234560.lua")
+        with self.assertRaises(ValueError):
+            main.read_lua_source("", "")
+
+
+class LuaRpcTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._orig_runtime = main.decky.DECKY_PLUGIN_RUNTIME_DIR
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._td.name
+        self.plugin = main.Plugin()
+        self._patches = [
+            mock.patch.object(main, "_ensure_engine", return_value=True),
+            mock.patch.object(main, "lua_parse", lua_parse),
+            mock.patch.object(
+                main, "depotkeys",
+                types.SimpleNamespace(get_key=lambda _d: "")),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._orig_runtime
+        self._td.cleanup()
+
+    def test_preview_lua_reports_counts(self):
+        result = asyncio.run(self.plugin.preview_lua(
+            text=LUA_TEXT, path=""))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["appid"], "1234560")
+        self.assertEqual(result["keysCount"], 1)
+        self.assertEqual(result["newKeys"], 1)
+        self.assertEqual(result["gidsCount"], 1)
+        self.assertEqual(result["depots"][0]["depotId"], "1234561")
+        self.assertEqual(result["depots"][0]["gid"], "555666777")
+
+    def test_import_lua_saves_keys_and_pins(self):
+        result = asyncio.run(self.plugin.import_lua(text=LUA_TEXT))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["appid"], "1234560")
+        self.assertEqual(result["addedKeys"], 1)
+        self.assertEqual(result["gidsCount"], 1)
+        data = main.load_userkeys()
+        self.assertEqual(data["keys"], {"1234561": KEY_A})
+        self.assertEqual(data["pins"], {"1234560": {"1234561": "555666777"}})
+        again = asyncio.run(self.plugin.import_lua(text=LUA_TEXT))
+        self.assertEqual(again["addedKeys"], 0)
+
+    def test_import_lua_rejects_noise(self):
+        empty = asyncio.run(self.plugin.import_lua(text="-- nothing here\n"))
+        self.assertFalse(empty["ok"])
+        no_key = asyncio.run(self.plugin.import_lua(
+            text="addappid(42)\n", app_id="42"))
+        self.assertFalse(no_key["ok"])
+
+    def test_run_install_job_passes_lua_overrides(self):
+        main.merge_user_keys({"1234561": KEY_A}, "1234560",
+                             {"1234561": "555"}, None)
+        calls = {}
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls["kwargs"] = kwargs
+                return {"install": None, "download": {}}
+
+        job = _FakeJob("1234560")
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "install_work_dir",
+                                  return_value=self._td.name), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            main._run_install_job(job, "1234560")
+        self.assertEqual(calls["kwargs"].get("lua_overrides"),
+                         {"keys": {"1234561": KEY_A},
+                          "gids": {"1234561": "555"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

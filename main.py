@@ -34,11 +34,12 @@ import job_manager
 # 惰性加载 = 首次 RPC 调用时才 import，成功后终身缓存。
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
-_ENGINE_EXPECTED = ("register",)  # 新版引擎必须含的模块（升级完整性检查）
+_ENGINE_EXPECTED = ("register", "lua_parse", "manifest_sources")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
-appinfo = cdn = chunk_dl = deep_clean = installer = register = None
+appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
+lua_parse = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 
@@ -50,7 +51,8 @@ def _ensure_engine():
     失败不重试 import 本身（Python 模块缓存），但错误信息保留供展示。
     """
     global _engine_loaded, _ENGINE_ERROR
-    global appinfo, cdn, chunk_dl, deep_clean, installer, register
+    global appinfo, cdn, chunk_dl, deep_clean, depotkeys, installer, register
+    global lua_parse
     global sff_library, sff_manifest, manifest_ids, pipeline
     global storesearch, uninstaller
     if _engine_loaded:
@@ -73,10 +75,10 @@ def _ensure_engine():
         if _ENGINE_DIR not in sys.path:
             sys.path.insert(0, _PLUGIN_DIR)
         try:
-            from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, installer,
-                                library as sff_library, manifest as sff_manifest,
-                                manifest_ids, pipeline, register, storesearch,
-                                uninstaller)
+            from sff_dd import (appinfo, cdn, chunk_dl, deep_clean, depotkeys,
+                                installer, library as sff_library, lua_parse,
+                                manifest as sff_manifest, manifest_ids, pipeline,
+                                register, storesearch, uninstaller)
             _ENGINE_ERROR = ""
             _engine_loaded = True
             decky.logger.info("sff_dd 引擎惰性加载成功")
@@ -89,7 +91,8 @@ def _ensure_engine():
         except Exception as _exc:
             import traceback as _tb
             _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
-            appinfo = cdn = chunk_dl = deep_clean = installer = register = None
+            appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
+            lua_parse = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
             storesearch = uninstaller = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
@@ -258,6 +261,103 @@ def resolve_workers(settings, auto_value=None):
     if auto_value is None:
         auto_value = auto_workers()
     return auto_value
+
+
+# ---------------------------------------------------------------------------
+# 用户 lua key 库（插件 runtime 持久化；不污染内置 depotkeys.db）
+# ---------------------------------------------------------------------------
+def _userkeys_path():
+    """用户 lua 导入的 key / 固定版本（runtime 目录；插件升级保留）。"""
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "userkeys.json")
+
+
+def _empty_userkeys():
+    return {"keys": {}, "pins": {}}
+
+
+def load_userkeys(path=None):
+    """读取 userkeys.json；缺失/损坏返回空结构。
+
+    结构：``{"keys": {depot_id: key}, "pins": {appid: {depot_id: gid}}}``
+    """
+    path = path or _userkeys_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return _empty_userkeys()
+    if not isinstance(data, dict):
+        return _empty_userkeys()
+    keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+    pins = data.get("pins") if isinstance(data.get("pins"), dict) else {}
+    return {"keys": {str(k): str(v) for k, v in keys.items() if v},
+            "pins": {str(a): {str(d): str(g) for d, g in (m or {}).items() if g}
+                     for a, m in pins.items() if isinstance(m, dict)}}
+
+
+def save_userkeys(data, path=None):
+    """原子写入 userkeys.json（tmp + os.replace）；返回是否成功。"""
+    path = path or _userkeys_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def merge_user_keys(keys, appid="", gids=None, path=None):
+    """把 lua 解析结果合并进用户 key 库。
+
+    返回 ``(新增 key 数, 更新 key 数, 保存成功)``；``gids`` 非空时同时
+    写 ``pins[appid]``（该 appid 的固定版本覆盖）。
+    """
+    data = load_userkeys(path)
+    old = data["keys"]
+    added = 0
+    updated = 0
+    for depot_id, key in (keys or {}).items():
+        depot_id = str(depot_id)
+        key = str(key or "").lower()
+        if not key:
+            continue
+        prev = old.get(depot_id)
+        if prev == key:
+            continue
+        if prev:
+            updated += 1
+        else:
+            added += 1
+        old[depot_id] = key
+    if appid and gids:
+        data["pins"][str(appid)] = {str(d): str(g)
+                                    for d, g in gids.items() if g}
+    saved = save_userkeys(data, path)
+    return added, updated, saved
+
+
+def lua_overrides_for(appid):
+    """该 appid 安装时传给引擎的 lua 覆盖：``{"keys": {...}, "gids": {...}}``。"""
+    data = load_userkeys()
+    keys = data.get("keys") or {}
+    gids = (data.get("pins") or {}).get(str(appid)) or {}
+    if not keys and not gids:
+        return None
+    return {"keys": keys, "gids": gids}
+
+
+def read_lua_source(text="", path=""):
+    """读 lua 内容：优先 ``text``，否则读 ``path`` 指向的本地文件。"""
+    if (text or "").strip():
+        return str(text), ""
+    path = str(path or "").strip()
+    if not path:
+        raise ValueError("请粘贴 lua 内容或填写设备上的 lua 文件路径")
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read(), os.path.basename(path)
 
 
 # ---------------------------------------------------------------------------
@@ -476,13 +576,27 @@ def _run_install_job(job, appid):
         job.log("[并发] {} 线程（{}）".format(workers, w_mode))
     except Exception:
         pass
+    # 论坛 lua 导入的覆盖：用户 key 库 + 该 appid 的固定 gid
+    overrides = None
+    try:
+        overrides = lua_overrides_for(appid)
+        if overrides:
+            job.log("[lua] 用户 key {} 个 / 固定 gid {} 个".format(
+                len(overrides.get("keys") or {}),
+                len(overrides.get("gids") or {})))
+            decky.logger.info("[安装 %s] lua 覆盖：keys=%d gids=%d", appid,
+                              len(overrides.get("keys") or {}),
+                              len(overrides.get("gids") or {}))
+    except Exception:
+        overrides = None
     try:
         result = pipeline.run(
             appid, work_dir,
             steam_root=None, sls_dir=None,          # sff_dd 自动探测
             workers=workers,
             download_only=False, apply=True, force=True,
-            verify_existing=True, progress=sink, keep_cache=False)
+            verify_existing=True, progress=sink, keep_cache=False,
+            lua_overrides=overrides)
     except Exception as exc:
         # 失败原因要落到 PluginLoader.log：以前只有 Job 内存里有
         # （job.log / finish_error），日志文件里啥都看不到，排查只能靠猜。
@@ -600,6 +714,7 @@ class Plugin:
                "workersSetting": w_setting,
                "workersAuto": w_auto,
                "workersChoices": list(WORKERS_CHOICES),
+               "userKeys": len(load_userkeys().get("keys") or {}),
                "pythonVersion": sys.version.split()[0],
                "aesBackend": aes_backend,
                "engineError": _ENGINE_ERROR,
@@ -762,6 +877,95 @@ class Plugin:
 
     async def get_steam_manifest_ids(self, app_id: str) -> dict:
         return await asyncio.to_thread(get_steam_manifest_ids, str(app_id))
+
+    # ---------------- 论坛 lua 导入（补 key / 固定版本） ----------------
+    async def preview_lua(self, text: str = "", path: str = "") -> dict:
+        """解析 lua（只读）：返回 appid、depot key / gid 摘要与新 key 数。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing", "message": _ENGINE_ERROR}
+        try:
+            content, filename = await asyncio.to_thread(
+                read_lua_source, text, path)
+            if not content.strip():
+                return {"ok": False, "message": "lua 内容为空"}
+            parsed = lua_parse.parse_lua(content, filename=filename)
+            userkeys = load_userkeys()
+            known_user = userkeys.get("keys") or {}
+            depots = []
+            new_keys = 0
+            for depot_id, _key in sorted(parsed["keys"].items()):
+                in_builtin = False
+                try:
+                    in_builtin = bool(depotkeys.get_key(depot_id))
+                except Exception:
+                    in_builtin = False
+                in_user = depot_id in known_user
+                depots.append({
+                    "depotId": depot_id,
+                    "hasKey": True,
+                    "keyKnown": in_builtin or in_user,
+                    "gid": parsed["gids"].get(depot_id, ""),
+                })
+                if not in_builtin and not in_user:
+                    new_keys += 1
+            for depot_id, gid in sorted(parsed["gids"].items()):
+                if depot_id in parsed["keys"]:
+                    continue
+                depots.append({"depotId": depot_id, "hasKey": False,
+                               "keyKnown": False, "gid": gid})
+            return _json_safe({
+                "ok": True,
+                "appid": parsed.get("appid") or "",
+                "filename": filename,
+                "keysCount": len(parsed["keys"]),
+                "newKeys": new_keys,
+                "gidsCount": len(parsed["gids"]),
+                "tokensCount": len(parsed["tokens"]),
+                "appids": parsed.get("appids") or [],
+                "depots": depots,
+                "warnings": parsed.get("warnings") or [],
+            })
+        except Exception as exc:
+            decky.logger.exception("preview_lua failed")
+            return {"ok": False, "message": str(exc)}
+
+    async def import_lua(self, app_id: str = "", text: str = "",
+                         path: str = "") -> dict:
+        """解析 lua → 保存 depot key 到用户库 + 该 appid 的固定 gid。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing", "message": _ENGINE_ERROR}
+        try:
+            content, filename = await asyncio.to_thread(
+                read_lua_source, text, path)
+            if not content.strip():
+                return {"ok": False, "message": "lua 内容为空"}
+            parsed = lua_parse.parse_lua(content, filename=filename)
+            target = str(app_id or "").strip() or parsed.get("appid") or ""
+            if not target.isdigit():
+                return {"ok": False,
+                        "message": "无法识别 AppID：请用 <appid>.lua 命名或手动填入"}
+            if not parsed["keys"] and not parsed["gids"]:
+                return {"ok": False,
+                        "message": "lua 里没有可用的 depot key / setManifestid 行"}
+            added, updated, saved = await asyncio.to_thread(
+                merge_user_keys, parsed["keys"], target, parsed["gids"])
+            if not saved:
+                return {"ok": False, "message": "用户 key 库保存失败"}
+            decky.logger.info(
+                "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d",
+                target, added, updated, len(parsed["gids"]))
+            return _json_safe({
+                "ok": True,
+                "appid": target,
+                "addedKeys": added,
+                "updatedKeys": updated,
+                "gidsCount": len(parsed["gids"]),
+                "tokensCount": len(parsed["tokens"]),
+                "warnings": parsed.get("warnings") or [],
+            })
+        except Exception as exc:
+            decky.logger.exception("import_lua failed")
+            return {"ok": False, "message": str(exc)}
 
     # ---------------- 长任务 ----------------
     async def start_install(self, app_id: str, name: str = "") -> dict:

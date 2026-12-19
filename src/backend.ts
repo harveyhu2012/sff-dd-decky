@@ -15,6 +15,7 @@ export interface EnvironmentResult {
   workersSetting?: number;
   workersAuto?: number;
   workersChoices?: number[];
+  userKeys?: number;
   pythonVersion?: string;
   engineError?: string;
 }
@@ -161,3 +162,43 @@ export const getInterrupted = callable<
 export const dismissInterrupted = callable<
   [], { ok: boolean; message?: string }
 >("dismiss_interrupted");
+
+// 论坛 lua 导入（SteamTools 语法）：提取 depot key 存用户库 + setManifestid 固定版本
+export interface LuaDepotSummary {
+  depotId: string;
+  hasKey: boolean;
+  keyKnown: boolean;
+  gid: string;
+}
+
+export interface LuaPreviewResponse {
+  ok: boolean;
+  message?: string;
+  appid?: string;
+  filename?: string;
+  keysCount?: number;
+  newKeys?: number;
+  gidsCount?: number;
+  tokensCount?: number;
+  appids?: string[];
+  depots?: LuaDepotSummary[];
+  warnings?: string[];
+}
+
+export interface LuaImportResponse {
+  ok: boolean;
+  message?: string;
+  appid?: string;
+  addedKeys?: number;
+  updatedKeys?: number;
+  gidsCount?: number;
+  tokensCount?: number;
+  warnings?: string[];
+}
+
+export const previewLua = callable<
+  [text: string, path: string], LuaPreviewResponse
+>("preview_lua");
+export const importLua = callable<
+  [appId: string, text: string, path: string], LuaImportResponse
+>("import_lua");

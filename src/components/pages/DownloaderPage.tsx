@@ -1,7 +1,8 @@
 import { DialogButton, Focusable, TextField } from "@decky/ui";
 import { useState } from "react";
-import { FaDownload, FaGamepad, FaSearch, FaSyncAlt } from "react-icons/fa";
-import { searchGames, startInstall } from "../../backend";
+import { FaDownload, FaFileCode, FaGamepad, FaSearch, FaSyncAlt } from "react-icons/fa";
+import { importLua, previewLua, searchGames, startInstall } from "../../backend";
+import type { LuaPreviewResponse } from "../../backend";
 import { openTab } from "../../nav";
 import type { GameSearchResult } from "../../lib/types";
 import { ActionButton, EmptyState, Muted, Row, SectionTitle, Tag, UiStyles } from "../ui/primitives";
@@ -37,6 +38,13 @@ export function DownloaderPage() {
   const [busy, setBusy] = useState(false);
   const [searching, setSearching] = useState(false);
   const [message, setMessage] = useState("");
+  // 论坛 lua 导入（补 depot key / 固定版本）
+  const [luaOpen, setLuaOpen] = useState(false);
+  const [luaPath, setLuaPath] = useState("");
+  const [luaText, setLuaText] = useState("");
+  const [luaBusy, setLuaBusy] = useState(false);
+  const [luaMessage, setLuaMessage] = useState("");
+  const [luaPreview, setLuaPreview] = useState<LuaPreviewResponse | null>(null);
 
   const doSearch = async () => {
     const q = query.trim();
@@ -79,6 +87,55 @@ export function DownloaderPage() {
     }
   };
 
+  const doPreviewLua = async () => {
+    if (luaBusy) return;
+    setLuaBusy(true);
+    setLuaMessage("");
+    setLuaPreview(null);
+    try {
+      const resp = await previewLua(luaText, luaPath.trim());
+      if (!resp.ok) {
+        setLuaMessage("解析失败：" + (resp.message ?? "未知错误"));
+        return;
+      }
+      setLuaPreview(resp);
+      if (!resp.appid) setLuaMessage("未识别出 AppID：请用 <appid>.lua 命名，或其内容里包含 addappid(游戏AppID)。");
+    } catch (err) {
+      setLuaMessage("解析失败：" + String(err));
+    } finally {
+      setLuaBusy(false);
+    }
+  };
+
+  const doImportLua = async () => {
+    if (luaBusy) return;
+    setLuaBusy(true);
+    setLuaMessage("");
+    try {
+      const resp = await importLua("", luaText, luaPath.trim());
+      if (!resp.ok) {
+        setLuaMessage("导入失败：" + (resp.message ?? "未知错误"));
+        return;
+      }
+      const appId = resp.appid ?? luaPreview?.appid ?? "";
+      if (!appId) {
+        setLuaMessage("已保存 key，但没识别出 AppID，无法自动开始下载。");
+        return;
+      }
+      setLuaMessage("已保存 lua：新增 key " + (resp.addedKeys ?? 0) + " 个，固定 gid " + (resp.gidsCount ?? 0) + " 个。开始下载…");
+      const started = await startInstall(appId, "");
+      if (started.ok) {
+        openTab("queue");
+      } else {
+        setLuaMessage("已保存 lua，但下载没能开始：" + (started.message ?? started.code ?? "未知错误"));
+      }
+    } catch (err) {
+      setLuaMessage("导入失败：" + String(err));
+    } finally {
+      setLuaBusy(false);
+    }
+  };
+
   return (
     <div style={{ padding: "4px 20px" }}>
       <UiStyles />
@@ -95,6 +152,84 @@ export function DownloaderPage() {
           {searching ? <FaSyncAlt className="mdl-spin" /> : <FaSearch />} 搜索
         </ActionButton>
       </Row>
+
+      <Row style={{ width: "100%", marginBottom: 8 }}>
+        <ActionButton onClick={() => setLuaOpen((v) => !v)} disabled={luaBusy}>
+          <FaFileCode /> {luaOpen ? "收起 Lua 导入" : "从 Lua 导入（补 key / 固定版本）"}
+        </ActionButton>
+      </Row>
+
+      {luaOpen ? (
+        <div style={{
+          border: "1px solid rgba(255,255,255,0.10)", borderRadius: 10,
+          padding: 12, marginBottom: 10, display: "flex", flexDirection: "column", gap: 8,
+          background: "rgba(255,255,255,0.03)",
+        }}>
+          <Muted>
+            论坛 lua（addappid / setManifestid 语法）不能直接交给 SLSsteam 加载；
+            这里只提取 depot key 存进用户库、把 setManifestid 当作版本固定，然后照常下载。
+          </Muted>
+          <Row style={{ width: "100%" }}>
+            <Focusable style={{ flex: 1 }}>
+              <TextField
+                placeholder="设备上的 lua 文件路径，如 /sdcard/Download/1234560.lua"
+                value={luaPath}
+                onChange={(e) => setLuaPath(e.target.value)}
+              />
+            </Focusable>
+            <ActionButton onClick={() => void doPreviewLua()} disabled={luaBusy}>
+              解析预览
+            </ActionButton>
+          </Row>
+          <textarea
+            placeholder="或直接粘贴 lua 内容（addappid / setManifestid 行）"
+            value={luaText}
+            onChange={(e) => setLuaText(e.target.value)}
+            rows={5}
+            spellCheck={false}
+            style={{
+              width: "100%", boxSizing: "border-box", resize: "vertical",
+              borderRadius: 6, padding: 8, fontSize: "12px", lineHeight: 1.4,
+              color: "#dfe3e6", background: "rgba(0,0,0,0.35)",
+              border: "1px solid rgba(255,255,255,0.12)", fontFamily: "monospace",
+            }}
+          />
+          {luaPreview ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <Row style={{ flexWrap: "wrap", gap: 6 }}>
+                {luaPreview.appid ? <Tag color="#1a9fff">AppID {luaPreview.appid}</Tag> : null}
+                <Tag>depot {luaPreview.depots?.length ?? 0}</Tag>
+                <Tag color={(luaPreview.newKeys ?? 0) > 0 ? "#5cba47" : undefined}>
+                  带 key {luaPreview.keysCount ?? 0}（新增 {luaPreview.newKeys ?? 0}）
+                </Tag>
+                {(luaPreview.gidsCount ?? 0) > 0 ? <Tag color="#f5a623">固定 gid {luaPreview.gidsCount}</Tag> : null}
+                {(luaPreview.tokensCount ?? 0) > 0 ? <Tag>token {luaPreview.tokensCount}</Tag> : null}
+              </Row>
+              {(luaPreview.depots ?? []).slice(0, 8).map((d) => (
+                <Muted key={d.depotId}>
+                  depot {d.depotId}：{d.hasKey ? (d.keyKnown ? "key 已有" : "key 新增") : "无 key"}
+                  {d.gid ? "，gid " + d.gid : ""}
+                </Muted>
+              ))}
+              {(luaPreview.warnings ?? []).map((w, i) => (
+                <Muted key={i} style={{ color: "#f5a623" }}>警告：{w}</Muted>
+              ))}
+            </div>
+          ) : null}
+          {luaMessage ? <Muted style={{ color: "#f5a623" }}>{luaMessage}</Muted> : null}
+          <Row>
+            <ActionButton onClick={() => void doImportLua()} variant="primary" disabled={luaBusy}>
+              <FaDownload /> 导入并下载
+            </ActionButton>
+            <ActionButton
+              onClick={() => { setLuaText(""); setLuaPath(""); setLuaPreview(null); setLuaMessage(""); }}
+              disabled={luaBusy}
+            >
+              清空
+            </ActionButton>
+          </Row>
+        </div>
+      ) : null}
 
       {message ? <Muted style={{ margin: "6px 0" }}>{message}</Muted> : null}
 
