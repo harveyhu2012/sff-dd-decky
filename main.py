@@ -765,8 +765,16 @@ class Plugin:
                 "install", normalized, name,
                 target=lambda j: _run_install_job(j, normalized))
             if error:
-                return {"ok": False, "code": error,
-                        "message": "已有任务进行中" if error == "busy" else error}
+                message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
+                           else "已有任务进行中" if error == "busy"
+                           else error)
+                return {"ok": False, "code": error, "message": message}
+            # 重试场景：新任务已入队 → 清掉同 appid 的旧失败/取消记录
+            try:
+                job_manager.job_manager.drop_finished(
+                    normalized, ("failed", "cancelled"))
+            except Exception:
+                pass
             return {"ok": True, "jobId": job.id}
         except Exception as exc:
             decky.logger.exception("start_install failed")
@@ -785,8 +793,15 @@ class Plugin:
                 "deep_clean" if deep else "uninstall", normalized,
                 target=lambda j: _run_uninstall_job(j, normalized, bool(deep)))
             if error:
-                return {"ok": False, "code": error,
-                        "message": "已有任务进行中" if error == "busy" else error}
+                message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
+                           else "已有任务进行中" if error == "busy"
+                           else error)
+                return {"ok": False, "code": error, "message": message}
+            try:
+                job_manager.job_manager.drop_finished(
+                    normalized, ("failed", "cancelled"))
+            except Exception:
+                pass
             return {"ok": True, "jobId": job.id}
         except Exception as exc:
             decky.logger.exception("start_uninstall failed")
@@ -794,6 +809,12 @@ class Plugin:
 
     async def cancel_job(self, job_id: str) -> dict:
         return {"ok": job_manager.job_manager.cancel(str(job_id))}
+
+    async def remove_job(self, job_id: str) -> dict:
+        """队列页「清理」：移除一条已结束的任务记录。"""
+        if not job_manager.job_manager.remove(str(job_id)):
+            return {"ok": False, "message": "任务不存在或未结束（请先取消）"}
+        return {"ok": True}
 
     # ---------------- 已装列表 ----------------
     async def list_installed(self) -> dict:

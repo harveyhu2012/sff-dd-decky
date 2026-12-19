@@ -2,7 +2,7 @@ import { DialogButton, Menu, MenuItem, showContextMenu } from "@decky/ui";
 import { FaGamepad, FaListUl, FaRedo } from "react-icons/fa";
 import { useEffect, useState } from "react";
 import {
-  dismissInterrupted, getInterrupted, startInstall,
+  dismissInterrupted, getInterrupted, removeJob, startInstall,
 } from "../../backend";
 import type { InterruptedJob } from "../../backend";
 import type { JobSnapshot } from "../../lib/types";
@@ -13,9 +13,24 @@ import { GameArt } from "../ui/GameArt";
 // SFF: 方案 B——队列行 A 键打开菜单（取消/重试入菜单），
 // 行内不再嵌套按钮（嵌套按钮手柄焦点不可达的实机教训）。
 
-function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
+async function clearJobRecord(jobId: string, refresh?: () => void) {
+  try { await removeJob(jobId); } catch { /* ignore */ }
+  refresh?.();
+}
+
+async function retryJobRecord(job: JobSnapshot, refresh?: () => void) {
+  // 先清掉旧的失败/取消记录，再开新任务（后端入队后也会清一次兜底）
+  try { await removeJob(job.id); } catch { /* ignore */ }
+  try { await startInstall(job.appId, job.name); } catch { /* ignore */ }
+  refresh?.();
+}
+
+function JobRow({ job, autoFocus, refresh }: {
+  job: JobSnapshot; autoFocus: boolean; refresh?: () => void;
+}) {
   const canCancel = job.status === "queued" || job.status === "running";
   const canRetry = (job.status === "failed" || job.status === "cancelled") && job.kind === "install";
+  const canClear = job.status === "done" || job.status === "failed" || job.status === "cancelled";
   const progress = job.bytesTotal > 0
     ? Math.min(100, Math.round((job.bytesDone / job.bytesTotal) * 100))
     : 0;
@@ -32,12 +47,17 @@ function JobRow({ job, autoFocus }: { job: JobSnapshot; autoFocus: boolean }) {
         {canRetry ? (
           <MenuItem
             tone="destructive"
-            onSelected={() => { void startInstall(job.appId, job.name); }}
+            onSelected={() => { void retryJobRecord(job, refresh); }}
           >
             重新安装（重试）
           </MenuItem>
         ) : null}
-        {!canCancel && !canRetry ? (
+        {canClear ? (
+          <MenuItem onSelected={() => { void clearJobRecord(job.id, refresh); }}>
+            清理记录
+          </MenuItem>
+        ) : null}
+        {!canCancel && !canRetry && !canClear ? (
           <MenuItem onSelected={() => undefined} disabled>
             无可用操作
           </MenuItem>
@@ -134,7 +154,7 @@ function InterruptedBar({ onDismiss, activeAppIds }: {
 }
 
 export function QueuePage() {
-  const [jobs, , rpcError] = useJobs();
+  const [jobs, refreshJobs, rpcError] = useJobs();
   const visible = [...jobs].reverse(); // 最近的在前
   const [interruptedGone, setInterruptedGone] = useState(false);
   // 当前活跃任务的 appid 集合（running/queued）——防误报中断条
@@ -162,7 +182,8 @@ export function QueuePage() {
       ) : (
         <Column style={{ gap: 6 }}>
           {visible.map((job, i) => (
-            <JobRow key={job.id} job={job} autoFocus={i === 0 && job.status === "failed"} />
+            <JobRow key={job.id} job={job}
+              autoFocus={i === 0 && job.status === "failed"} refresh={refreshJobs} />
           ))}
         </Column>
       )}

@@ -199,6 +199,80 @@ class TestJobManager(unittest.TestCase):
         # 都结束后不再活跃
         self.assertEqual(mgr.active_appids(), set())
 
+    def test_duplicate_submit_same_appid_rejected(self):
+        """同一 appid 已在 running/queued → 再次提交返回 duplicate。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            job.finish_ok()
+
+        job_a, err_a = mgr.submit("install", "100", target=blocker)
+        self.assertIsNone(err_a)
+        self.assertTrue(started.wait(5.0))
+        dup, err_dup = mgr.submit(
+            "install", "100", target=lambda j: j.finish_ok())
+        self.assertIsNone(dup)
+        self.assertEqual(err_dup, "duplicate")
+        # 排队中的同 appid 也算重复
+        job_b, err_b = mgr.submit(
+            "install", "200", target=lambda j: j.finish_ok())
+        self.assertIsNone(err_b)
+        dup2, err_dup2 = mgr.submit(
+            "install", "200", target=lambda j: j.finish_ok())
+        self.assertIsNone(dup2)
+        self.assertEqual(err_dup2, "duplicate")
+        # 不同 appid 仍可排队
+        job_c, err_c = mgr.submit(
+            "install", "300", target=lambda j: j.finish_ok())
+        self.assertIsNone(err_c)
+        job_a.cancel()
+        release.set()
+        for j in (job_a, job_b, job_c):
+            self.assertTrue(self._wait_finished(mgr, j))
+
+    def test_remove_only_finished_job(self):
+        """清理记录：已结束可移除；running 的不可直接移除。"""
+        mgr = JobManager()
+        job, _ = mgr.submit("install", "1", target=lambda j: j.finish_ok())
+        self.assertTrue(self._wait_finished(mgr, job))
+        self.assertTrue(mgr.remove(job.id))
+        self.assertEqual(mgr.snapshot_all(), [])
+        self.assertFalse(mgr.remove(job.id))
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocker(j):
+            started.set()
+            release.wait(5.0)
+            j.finish_ok()
+
+        job2, _ = mgr.submit("install", "2", target=blocker)
+        self.assertTrue(started.wait(5.0))
+        self.assertFalse(mgr.remove(job2.id))
+        release.set()
+        self.assertTrue(self._wait_finished(mgr, job2))
+
+    def test_drop_finished_for_appid(self):
+        """重试清旧：只清同 appid 的 failed/cancelled，不动其它游戏。"""
+        mgr = JobManager()
+
+        def bad(j):
+            raise RuntimeError("boom")
+
+        failed, _ = mgr.submit("install", "5", target=bad)
+        self.assertTrue(self._wait_finished(mgr, failed))
+        self.assertEqual(failed.status, "failed")
+        ok, _ = mgr.submit("install", "6", target=lambda j: j.finish_ok())
+        self.assertTrue(self._wait_finished(mgr, ok))
+        self.assertEqual(mgr.drop_finished("5", ("failed", "cancelled")), 1)
+        self.assertEqual([s["appId"] for s in mgr.snapshot_all()], ["6"])
+        self.assertEqual(mgr.drop_finished("99"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

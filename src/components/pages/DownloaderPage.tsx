@@ -2,6 +2,7 @@ import { DialogButton, Focusable, TextField } from "@decky/ui";
 import { useState } from "react";
 import { FaDownload, FaGamepad, FaSearch, FaSyncAlt } from "react-icons/fa";
 import { searchGames, startInstall } from "../../backend";
+import { openTab } from "../../nav";
 import type { GameSearchResult } from "../../lib/types";
 import { ActionButton, EmptyState, Muted, Row, SectionTitle, Tag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
@@ -66,6 +67,8 @@ export function DownloaderPage() {
       const resp = await startInstall(game.appId, game.name);
       if (resp.ok) {
         setMessage("已开始安装「" + game.name + "」，到「任务队列」查看进度。装完重启 Steam 生效。");
+        // 自动切到任务队列页查看进度
+        openTab("queue");
       } else {
         setMessage("无法开始：" + (resp.message ?? resp.code ?? "未知错误"));
       }

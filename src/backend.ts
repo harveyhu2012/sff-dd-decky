@@ -140,6 +140,9 @@ export const startUninstall = callable<
 export const cancelJob = callable<
   [jobId: string], { ok: boolean }
 >("cancel_job");
+export const removeJob = callable<
+  [jobId: string], { ok: boolean; message?: string }
+>("remove_job");
 export const listInstalled = callable<[], InstalledResponse>("list_installed");
 
 // 中断任务（上次未完成，可断点续传）

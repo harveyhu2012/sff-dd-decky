@@ -178,7 +178,13 @@ class JobManager(object):
         """
         if target is None:
             return None, "no_target"
+        appid = str(appid)
         with self._lock:
+            # 同一游戏已在队列（running/queued）→ 不重复入队
+            for other in self._jobs.values():
+                if (other.appid == appid
+                        and other.status in ("running", "queued")):
+                    return None, "duplicate"
             self._seq += 1
             job = Job("{}-{}".format(kind, self._seq), kind, appid, name)
             self._jobs[job.id] = job
@@ -345,6 +351,52 @@ class JobManager(object):
                 job = self._jobs.get(jid)
                 if job is not None and job.finished_at:
                     self._jobs.pop(jid, None)
+
+    def remove(self, job_id):
+        """移除一条**已结束**的任务记录（队列页「清理」用）。
+
+        running/queued 不允许直接移除（请先取消）；返回是否成功。
+        """
+        job_id = str(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status in ("running", "queued"):
+                return False
+            self._jobs.pop(job_id, None)
+            try:
+                self._order.remove(job_id)
+            except ValueError:
+                pass
+            self._targets.pop(job_id, None)
+            self._on_events.pop(job_id, None)
+            self._persist_write()
+        return True
+
+    def drop_finished(self, appid, statuses=("failed", "cancelled")):
+        """清理同 appid 的已结束（默认 failed/cancelled）记录，返回移除数量。
+
+        用于「重试」：新任务入队后把旧的失败/取消记录自动清掉，避免队列
+        里同一游戏挂着多条历史失败条目。
+        """
+        appid = str(appid)
+        statuses = tuple(statuses)
+        removed = 0
+        with self._lock:
+            for jid in list(self._order):
+                job = self._jobs.get(jid)
+                if (job is not None and job.appid == appid
+                        and job.status in statuses):
+                    self._jobs.pop(jid, None)
+                    try:
+                        self._order.remove(jid)
+                    except ValueError:
+                        pass
+                    self._targets.pop(jid, None)
+                    self._on_events.pop(jid, None)
+                    removed += 1
+            if removed:
+                self._persist_write()
+        return removed
 
     # ------------------------------------------------------------------
     # 中断持久化
