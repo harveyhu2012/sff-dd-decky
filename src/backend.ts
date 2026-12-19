@@ -9,6 +9,7 @@ export interface EnvironmentResult {
   steamRoot: string;
   slsDir: string;
   cdnHost: string;
+  cdnHosts?: string[];
   workDir: string;
   pythonVersion?: string;
   engineError?: string;
@@ -85,6 +86,9 @@ export const getEnvironment = callable<[], EnvironmentResult>("get_environment")
 export const probeCdn = callable<
   [], { ok: boolean; host: string; probing?: boolean; message?: string }
 >("probe_cdn");
+export const setCdnHost = callable<
+  [host: string], { ok: boolean; host?: string; message?: string }
+>("set_cdn_host");
 
 // 全库扫描 / 版本固定
 export interface AllGameItem {

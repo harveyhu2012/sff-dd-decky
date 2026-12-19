@@ -48,6 +48,7 @@ export interface Environment {
   steamRoot: string;
   slsDir: string;
   cdnHost: string;
+  cdnHosts?: string[];
   workDir: string;
   pythonVersion?: string;
   engineError?: string;

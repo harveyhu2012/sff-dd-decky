@@ -84,6 +84,7 @@ def _ensure_engine():
                 decky.logger.info("AES 后端：%s", chunk_dl.aes_backend())
             except Exception:
                 pass
+            _apply_saved_cdn_host()
             return True
         except Exception as _exc:
             import traceback as _tb
@@ -148,6 +149,52 @@ def _work_dir():
     if custom:
         return custom
     return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "work")
+
+
+def _settings_path():
+    """插件设置文件（runtime 目录；插件升级保留）。"""
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "settings.json")
+
+
+def load_settings(path=None):
+    """读取插件设置（JSON 对象）；缺失/损坏返回 {}。"""
+    path = path or _settings_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(data, path=None):
+    """原子写入插件设置（tmp + os.replace）；返回是否成功。"""
+    path = path or _settings_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def _apply_saved_cdn_host():
+    """把 settings.json 里保存的固定 CDN 节点应用到 cdn（引擎加载后调用）。"""
+    if cdn is None:
+        return
+    try:
+        setter = getattr(cdn, "set_pinned_host", None)
+        if not callable(setter):
+            return
+        host = str(load_settings().get("cdnHost") or "").strip()
+        if host:
+            setter(host)
+            decky.logger.info("CDN 固定节点：%s", host)
+    except Exception:
+        decky.logger.exception("应用 CDN 节点设置失败")
 
 
 # ---------------------------------------------------------------------------
@@ -457,10 +504,19 @@ class Plugin:
                 aes_backend = chunk_dl.aes_backend()
             except Exception:
                 aes_backend = ""
+        cdn_host = ""
+        cdn_hosts = []
+        if engine_ok and cdn is not None:
+            try:
+                cdn_host = cdn.pinned_host() or ""
+                cdn_hosts = list(cdn.HOSTS)
+            except Exception:
+                pass
         env = {"ok": True, "engine": engine_ok,
                "steamRoot": self._env_cache.get("steamRoot", ""),
                "slsDir": self._env_cache.get("slsDir", ""),
-               "cdnHost": self._env_cache.get("cdnHost", ""),
+               "cdnHost": cdn_host,
+               "cdnHosts": cdn_hosts,
                "workDir": _work_dir(),
                "pythonVersion": sys.version.split()[0],
                "aesBackend": aes_backend,
@@ -489,6 +545,13 @@ class Plugin:
         """显式触发 CDN 节点测速（设置页按钮）。结果缓存在实例上。"""
         if not _ensure_engine():
             return {"ok": False, "host": "", "message": _ENGINE_ERROR}
+        try:
+            pinned = cdn.pinned_host()
+        except Exception:
+            pinned = None
+        if pinned:
+            # 已固定节点：不做测速（固定结果优先）
+            return {"ok": True, "host": pinned, "probing": False}
         cache = self._cdn_probe_cache
         if cache["probing"]:
             return {"ok": True, "host": cache["host"], "probing": True}
@@ -502,6 +565,27 @@ class Plugin:
             return {"ok": False, "host": "", "message": str(exc), "probing": False}
         finally:
             cache["probing"] = False
+
+    async def set_cdn_host(self, host: str = "") -> dict:
+        """设置固定 CDN 节点（空串 = 恢复自动测速），并持久化到 settings.json。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR}
+        try:
+            host = str(host or "").strip()
+            if host and host not in cdn.HOSTS:
+                return {"ok": False, "message": "未知 CDN 节点：" + host}
+            cdn.set_pinned_host(host)
+            data = load_settings()
+            data["cdnHost"] = host
+            saved = save_settings(data)
+            decky.logger.info("CDN 节点设置：%s", host or "自动")
+            if not saved:
+                return {"ok": False, "host": host,
+                        "message": "设置保存失败（本次进程内已生效）"}
+            return {"ok": True, "host": host}
+        except Exception as exc:
+            decky.logger.exception("set_cdn_host failed")
+            return {"ok": False, "message": str(exc)}
 
     async def _main(self):
         """Decky 生命周期：插件加载完成、开始接收 RPC 之前调用（模板必需）。"""

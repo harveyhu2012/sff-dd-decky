@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FaSyncAlt, FaWifi } from "react-icons/fa";
-import { probeCdn } from "../../backend";
+import { probeCdn, setCdnHost } from "../../backend";
 import { useEnvironment } from "../../lib/store";
 import { ActionButton, Column, EmptyState, Muted, Row, SectionTitle, StatTile, Tag, UiStyles } from "../ui/primitives";
 
@@ -22,9 +22,22 @@ function EnvRow({ label, value, ok }: { label: string; value: string; ok?: boole
   );
 }
 
+// SFF: 内置节点短名（设置页按钮用；未识别的直接显示 host）
+const CDN_LABELS: Record<string, string> = {
+  "alibaba.cdn.steampipe.steamcontent.com": "阿里云",
+  "steampipe.akamaized.net": "Akamai",
+  "cache11-tyo3.steamcontent.com": "东京 TYO3",
+  "fastly.cdn.steampipe.steamcontent.com": "Fastly",
+};
+
+function cdnLabel(host: string): string {
+  return CDN_LABELS[host] ?? host;
+}
+
 export function SettingsPage() {
-  const [env, , loading, rpcError] = useEnvironment();
+  const [env, refreshEnv, loading, rpcError] = useEnvironment();
   const [probing, setProbing] = useState(false);
+  const [savingHost, setSavingHost] = useState(false);
   const [cdnResult, setCdnResult] = useState("");
 
   const doProbe = async () => {
@@ -40,6 +53,23 @@ export function SettingsPage() {
       setCdnResult("测速失败：" + String(err));
     } finally {
       setProbing(false);
+    }
+  };
+
+  const doSetHost = async (host: string) => {
+    if (savingHost) return;
+    setSavingHost(true);
+    setCdnResult("");
+    try {
+      const r = await setCdnHost(host);
+      setCdnResult(r.ok
+        ? (host ? "已固定节点：" + cdnLabel(host) : "已恢复自动测速")
+        : ("设置失败：" + (r.message ?? "")));
+      refreshEnv();
+    } catch (err) {
+      setCdnResult("设置失败：" + String(err));
+    } finally {
+      setSavingHost(false);
     }
   };
 
@@ -86,11 +116,41 @@ export function SettingsPage() {
 
       <SectionTitle>CDN 节点</SectionTitle>
       <Row style={{ gap: 8 }}>
-        <ActionButton variant="primary" onClick={() => void doProbe()} disabled={probing}>
+        <ActionButton
+          variant="primary"
+          onClick={() => void doProbe()}
+          disabled={probing || !!env.cdnHost}
+        >
           {probing ? <FaSyncAlt className="mdl-spin" /> : <FaWifi />} 测速并选择最快节点
         </ActionButton>
         {cdnResult ? <Muted>{cdnResult}</Muted> : null}
       </Row>
+      <Column style={{ gap: 6, marginTop: 8 }}>
+        <Muted>
+          当前：{env.cdnHost
+            ? ("固定节点 " + cdnLabel(env.cdnHost) + "（失败会自动切到其它节点兜底）")
+            : "自动（测速选择最快节点）"}
+        </Muted>
+        <Row style={{ flexWrap: "wrap", gap: 6 }}>
+          <ActionButton
+            variant={env.cdnHost ? undefined : "primary"}
+            disabled={savingHost}
+            onClick={() => void doSetHost("")}
+          >
+            自动
+          </ActionButton>
+          {(env.cdnHosts ?? []).map((h) => (
+            <ActionButton
+              key={h}
+              variant={env.cdnHost === h ? "primary" : undefined}
+              disabled={savingHost}
+              onClick={() => void doSetHost(h)}
+            >
+              {cdnLabel(h)}
+            </ActionButton>
+          ))}
+        </Row>
+      </Column>
 
       <SectionTitle>说明</SectionTitle>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: 8, marginBottom: 8 }}>
