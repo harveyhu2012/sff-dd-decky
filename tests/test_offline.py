@@ -1288,11 +1288,22 @@ class DepotKeysTest(unittest.TestCase):
         raw = json.dumps(self._sample_json()).encode("utf-8")
 
         class _Resp(object):
-            def __init__(self, body):
+            def __init__(self, body, headers=None):
                 self._body = body
+                self._pos = 0
+                self.headers = headers if headers is not None else {
+                    "Content-Length": str(len(body))}
 
-            def read(self):
-                return self._body
+            def read(self, n=-1):
+                if self._pos >= len(self._body):
+                    return b""
+                if n is None or n < 0:
+                    out = self._body[self._pos:]
+                    self._pos = len(self._body)
+                    return out
+                out = self._body[self._pos:self._pos + n]
+                self._pos += len(out)
+                return out
 
             def __enter__(self):
                 return self
@@ -1319,9 +1330,13 @@ class DepotKeysTest(unittest.TestCase):
         class _Resp(object):
             def __init__(self, body):
                 self._body = body
+                self._pos = 0
+                self.headers = {}
 
-            def read(self):
-                return self._body
+            def read(self, n=-1):
+                out = self._body[self._pos:]
+                self._pos = len(self._body)
+                return out
 
             def __enter__(self):
                 return self
@@ -1364,6 +1379,58 @@ class DepotKeysTest(unittest.TestCase):
             # 未知子命令返回 2
             with mock.patch.object(sys, "stderr", _io.StringIO()):
                 self.assertEqual(depotkeys.main(["nope"]), 2)
+
+    def test_refresh_pool_progress_and_build(self):
+        raw = json.dumps(self._sample_json()).encode("utf-8")
+
+        class _Resp(object):
+            def __init__(self, body):
+                self._body = body
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(body))}
+
+            def read(self, n=-1):
+                if self._pos >= len(self._body):
+                    return b""
+                if n is None or n < 0:
+                    out = self._body[self._pos:]
+                    self._pos = len(self._body)
+                    return out
+                out = self._body[self._pos:self._pos + n]
+                self._pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        phases = []
+
+        def _cb(phase, got=0, total=0, extra=None):
+            phases.append((phase, got, total))
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "fallback_depotkeys.json"
+            dpath = Path(td) / "depotkeys.db"
+            with mock.patch.object(depotkeys, "default_json", return_value=jpath), \
+                 mock.patch.object(depotkeys, "default_db", return_value=dpath), \
+                 mock.patch.object(depotkeys.urllib.request, "urlopen",
+                                   return_value=_Resp(raw)):
+                res = depotkeys.refresh_pool(progress=_cb)
+
+        self.assertEqual(res["db_count"], 1200)
+        self.assertEqual(res["json_count"], 1200)
+        self.assertEqual(res["bytes"], len(raw))
+        names = [p[0] for p in phases]
+        self.assertIn("download", names)
+        self.assertIn("build", names)
+        self.assertEqual(names[-1], "done")
+        # 下载阶段累计字节数应等于 JSON 大小（分块读时回调递增）
+        dl = [p for p in phases if p[0] == "download"]
+        self.assertEqual(dl[-1][1], len(raw))
+        self.assertEqual(dl[-1][2], len(raw))
 
 
 class LuaParseTest(unittest.TestCase):

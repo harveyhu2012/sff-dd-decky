@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FaSyncAlt, FaWifi } from "react-icons/fa";
-import { probeCdn, setCdnHost, setWorkers } from "../../backend";
-import { useEnvironment } from "../../lib/store";
+import {
+  getKeyPool, keyPoolRefreshStatus, probeCdn, setCdnHost, setWorkers, startKeyPoolRefresh,
+} from "../../backend";
+import type { KeyPoolRefreshState, KeyPoolResponse } from "../../backend";
+import { formatBytes, useEnvironment } from "../../lib/store";
 import { ActionButton, Column, EmptyState, Muted, Row, SectionTitle, StatTile, Tag, UiStyles } from "../ui/primitives";
 
 // SFF: 设置页——环境自检 + 显式 CDN 测速按钮。
@@ -34,6 +37,31 @@ function cdnLabel(host: string): string {
   return CDN_LABELS[host] ?? host;
 }
 
+// SFF: key 池刷新状态 → 一行进度文案
+function fmtPoolTime(ts: number): string {
+  if (!ts) return "-";
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch {
+    return "-";
+  }
+}
+
+function poolProgressText(st?: KeyPoolRefreshState): string {
+  if (!st) return "";
+  if (st.phase === "download") {
+    if (st.total > 0) {
+      const pct = Math.min(100, Math.round((st.got * 100) / st.total));
+      return `下载中 ${formatBytes(st.got)} / ${formatBytes(st.total)}（${pct}%）`;
+    }
+    return `下载中… ${formatBytes(st.got)}`;
+  }
+  if (st.phase === "build") return "解析 JSON 并重建 depotkeys.db…";
+  if (st.phase === "done") return "完成";
+  if (st.phase === "error") return "失败";
+  return "";
+}
+
 export function SettingsPage() {
   const [env, refreshEnv, loading, rpcError] = useEnvironment();
   const [probing, setProbing] = useState(false);
@@ -41,6 +69,86 @@ export function SettingsPage() {
   const [cdnResult, setCdnResult] = useState("");
   const [savingWorkers, setSavingWorkers] = useState(false);
   const [workersResult, setWorkersResult] = useState("");
+
+  // SFF: key 池（depotkeys.db）——常驻条数/时间 + 后台刷新（阶段/百分比轮询）
+  const [pool, setPool] = useState<KeyPoolResponse | null>(null);
+  const [poolErr, setPoolErr] = useState("");
+  const [poolMsg, setPoolMsg] = useState("");
+  const [poolBusy, setPoolBusy] = useState(false);
+  const poolTimer = useRef<number | null>(null);
+
+  const stopPoolPoll = () => {
+    if (poolTimer.current !== null) {
+      window.clearInterval(poolTimer.current);
+      poolTimer.current = null;
+    }
+  };
+
+  const pollPool = () => {
+    stopPoolPoll();
+    poolTimer.current = window.setInterval(async () => {
+      try {
+        const r = await keyPoolRefreshStatus();
+        const st = r.refresh;
+        if (!st) return;
+        setPool((prev) => (prev ? { ...prev, refresh: st } : prev));
+        if (st.phase === "done" || st.phase === "error" || st.phase === "idle") {
+          stopPoolPoll();
+          setPoolBusy(false);
+          if (st.phase === "done") {
+            setPoolMsg(`已更新：${(st.count || 0).toLocaleString()} 条（来源 ${st.url || "?"}）`);
+          } else if (st.phase === "error") {
+            setPoolMsg("刷新失败：" + (st.error || "未知错误"));
+          }
+          void loadPool();
+        }
+      } catch {
+        // 单次轮询失败不打断，下一次继续
+      }
+    }, 500);
+  };
+
+  const loadPool = async () => {
+    try {
+      const r = await getKeyPool();
+      setPool(r);
+      setPoolErr(r.ok ? "" : (r.message || "读取 key 池失败"));
+      const st = r.refresh;
+      if (st && (st.phase === "download" || st.phase === "build")) {
+        // 打开设置页时后端仍在刷新：恢复轮询
+        setPoolBusy(true);
+        pollPool();
+      }
+    } catch (err) {
+      setPoolErr("读取 key 池失败：" + String(err));
+    }
+  };
+
+  useEffect(() => {
+    void loadPool();
+    return () => stopPoolPoll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const doRefreshPool = async () => {
+    if (poolBusy) return;
+    setPoolBusy(true);
+    setPoolMsg("");
+    setPoolErr("");
+    try {
+      const r = await startKeyPoolRefresh();
+      if (!r.ok) {
+        setPoolBusy(false);
+        setPoolMsg("刷新失败：" + (r.message ?? ""));
+        return;
+      }
+      if (r.refresh) setPool((prev) => (prev ? { ...prev, refresh: r.refresh } : prev));
+      pollPool();
+    } catch (err) {
+      setPoolBusy(false);
+      setPoolMsg("刷新失败：" + String(err));
+    }
+  };
 
   const doProbe = async () => {
     if (probing) return;
@@ -202,6 +310,24 @@ export function SettingsPage() {
         </Row>
         <Muted>自动：内部存储 12 线程、SD 卡/跨盘 4 线程（手机实测 12 线程最稳；上限 16）。</Muted>
         {workersResult ? <Muted>{workersResult}</Muted> : null}
+      </Column>
+
+      <SectionTitle>key 池（depotkeys.db）</SectionTitle>
+      <Column style={{ gap: 6 }}>
+        <Muted>
+          {pool?.info?.db_exists
+            ? `当前：${(pool.info.db_count || 0).toLocaleString()} 条 ｜ ${formatBytes(pool.info.db_size)} ｜ 更新于 ${fmtPoolTime(pool.info.db_mtime)}`
+            : "当前：尚未生成 depotkeys.db（点下方刷新）"}
+        </Muted>
+        <Row style={{ gap: 8 }}>
+          <ActionButton variant="primary" disabled={poolBusy} onClick={() => void doRefreshPool()}>
+            {poolBusy ? <FaSyncAlt className="mdl-spin" /> : <FaSyncAlt />} {poolBusy ? "刷新中…" : "刷新 key 池"}
+          </ActionButton>
+          {poolBusy && pool?.refresh ? <Muted>{poolProgressText(pool.refresh)}</Muted> : null}
+        </Row>
+        <Muted>从公开源下载 key 池 JSON（约 64 MB）并重建 SQLite；预计 15–60 秒，建议没有下载任务时操作。</Muted>
+        {poolMsg ? <Muted>{poolMsg}</Muted> : null}
+        {poolErr ? <Muted style={{ color: "#e05a5a" }}>{poolErr}</Muted> : null}
       </Column>
 
       <SectionTitle>说明</SectionTitle>

@@ -43,6 +43,7 @@ __all__ = [
     "get_key",
     "get_keys",
     "download_provider",
+    "refresh_pool",
     "pool_info",
     "main",
 ]
@@ -195,10 +196,15 @@ def _validate_provider_data(data):
     return len(data)
 
 
-def download_provider(urls=None, timeout=20):
+_DL_CHUNK = 64 * 1024
+
+
+def download_provider(urls=None, timeout=20, progress=None):
     """依次尝试公开源下载 key 池 JSON，校验后原子写入 cache/fallback_depotkeys.json。
 
-    返回 ``{"ok": True, "url": ..., "count": ..., "path": ...}``；全部失败抛 RuntimeError。
+    ``progress(got, total)`` 可选：下载阶段每读一块调用一次（total 未知时为 0）。
+    返回 ``{"ok": True, "url": ..., "count": ..., "bytes": ..., "path": ...}``；
+    全部失败抛 RuntimeError。
     注意：校验需要一次 json.loads（峰值内存数百 MB），建议在 PC 上执行。
     """
     urls = list(urls or PROVIDER_URLS)
@@ -207,7 +213,25 @@ def download_provider(urls=None, timeout=20):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "sff-dd-depotkeys"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+                total = 0
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except (AttributeError, TypeError, ValueError):
+                    total = 0
+                chunks = []
+                got = 0
+                while True:
+                    block = resp.read(_DL_CHUNK)
+                    if not block:
+                        break
+                    chunks.append(block)
+                    got += len(block)
+                    if progress is not None:
+                        try:
+                            progress(got, total)
+                        except Exception:  # noqa: BLE001
+                            pass
+                raw = b"".join(chunks)
             data = json.loads(raw.decode("utf-8"))
             count = _validate_provider_data(data)
             dest = default_json()
@@ -215,10 +239,38 @@ def download_provider(urls=None, timeout=20):
             tmp = dest.with_name(dest.name + ".tmp")
             tmp.write_bytes(raw)
             os.replace(str(tmp), str(dest))
-            return {"ok": True, "url": url, "count": count, "path": str(dest)}
+            return {"ok": True, "url": url, "count": count,
+                    "bytes": len(raw), "path": str(dest)}
         except Exception as exc:  # noqa: BLE001
             errors.append("{}: {}".format(url, exc))
     raise RuntimeError("key 池下载失败：" + "; ".join(errors))
+
+
+def refresh_pool(progress=None):
+    """下载 key 池 JSON 并重建 SQLite，返回统计（插件设置页后台线程用）。
+
+    ``progress(phase, got, total, extra)`` 可选：
+      - phase="download"：got/total 为字节数（total 可能为 0）；
+      - phase="build"   ：JSON 解析 + SQLite 写入中；
+      - phase="done"    ：完成，extra 为结果 dict。
+    """
+    def _report(phase, got=0, total=0, extra=None):
+        if progress is None:
+            return
+        try:
+            progress(phase, got, total, extra)
+        except Exception:  # noqa: BLE001
+            pass
+
+    _report("download", 0, 0)
+    res = download_provider(progress=lambda got, total: _report("download", got, total))
+    _report("build", res.get("bytes", 0), res.get("bytes", 0))
+    db = build_db()
+    cnt = _count_db(db)
+    out = {"ok": True, "url": res["url"], "json_count": res["count"],
+           "db_count": cnt, "bytes": res.get("bytes", 0), "db_path": str(db)}
+    _report("done", out["bytes"], out["bytes"], out)
+    return out
 
 
 def pool_info():

@@ -100,6 +100,45 @@ export const setWorkers = callable<
   { ok: boolean; workers?: number; effective?: number; message?: string }
 >("set_workers");
 
+// ---------------- key 池（depotkeys.db） ----------------
+export interface KeyPoolInfo {
+  json_path: string;
+  json_exists: boolean;
+  json_size: number;
+  json_mtime: number;
+  db_path: string;
+  db_exists: boolean;
+  db_size: number;
+  db_mtime: number;
+  db_count: number;
+}
+
+export interface KeyPoolRefreshState {
+  phase: "idle" | "download" | "build" | "done" | "error";
+  got: number;
+  total: number;
+  error: string;
+  url: string;
+  count: number;
+  started: number;
+  finished: number;
+}
+
+export interface KeyPoolResponse {
+  ok: boolean;
+  message?: string;
+  info?: KeyPoolInfo;
+  refresh?: KeyPoolRefreshState;
+}
+
+export const getKeyPool = callable<[], KeyPoolResponse>("get_key_pool");
+export const startKeyPoolRefresh = callable<
+  [], { ok: boolean; message?: string; already?: boolean; refresh?: KeyPoolRefreshState }
+>("start_key_pool_refresh");
+export const keyPoolRefreshStatus = callable<
+  [], { ok: boolean; refresh?: KeyPoolRefreshState }
+>("key_pool_refresh_status");
+
 // 全库扫描 / 版本固定
 export interface AllGameItem {
   appid: string;

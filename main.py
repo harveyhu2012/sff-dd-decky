@@ -1309,6 +1309,60 @@ def _list_installed():
         return {"ok": False, "message": str(exc)}
 
 
+# ---------------- key 池（depotkeys.db）后台刷新 ----------------
+# 设置页按钮 → start_key_pool_refresh 起后台线程下载 JSON 并重建 SQLite；
+# 前端轮询 key_pool_refresh_status 显示阶段/百分比（下载 66MB 需要 15–60 秒）。
+_KEYPOOL_LOCK = threading.Lock()
+_KEYPOOL_STATE = {
+    "phase": "idle",      # idle / download / build / done / error
+    "got": 0,
+    "total": 0,
+    "error": "",
+    "url": "",
+    "count": 0,
+    "started": 0,
+    "finished": 0,
+}
+
+
+def _keypool_snapshot():
+    with _KEYPOOL_LOCK:
+        return dict(_KEYPOOL_STATE)
+
+
+def _keypool_progress(phase, got=0, total=0, extra=None):
+    with _KEYPOOL_LOCK:
+        _KEYPOOL_STATE["phase"] = phase
+        _KEYPOOL_STATE["got"] = int(got or 0)
+        _KEYPOOL_STATE["total"] = int(total or 0)
+        if phase == "done" and isinstance(extra, dict):
+            _KEYPOOL_STATE["url"] = str(extra.get("url") or "")
+            _KEYPOOL_STATE["count"] = int(extra.get("db_count") or 0)
+
+
+def _keypool_worker():
+    try:
+        res = depotkeys.refresh_pool(progress=_keypool_progress)
+        with _KEYPOOL_LOCK:
+            _KEYPOOL_STATE.update({
+                "phase": "done",
+                "got": int(res.get("bytes") or 0),
+                "total": int(res.get("bytes") or 0),
+                "url": str(res.get("url") or ""),
+                "count": int(res.get("db_count") or 0),
+                "error": "",
+                "finished": int(time.time()),
+            })
+        decky.logger.info("key 池刷新完成：%s 条（来源 %s）",
+                          res.get("db_count"), res.get("url"))
+    except Exception as exc:  # noqa: BLE001
+        with _KEYPOOL_LOCK:
+            _KEYPOOL_STATE["phase"] = "error"
+            _KEYPOOL_STATE["error"] = str(exc)
+            _KEYPOOL_STATE["finished"] = int(time.time())
+        decky.logger.error("key 池刷新失败：%s", exc)
+
+
 class Plugin:
     async def _unload(self):
         decky.logger.info("SFF Deck backend stopped")
@@ -1440,6 +1494,39 @@ class Plugin:
         effective = v or auto_workers()
         decky.logger.info("下载并发设置：%s", effective if v else "自动（{}）".format(effective))
         return {"ok": True, "workers": v, "effective": effective}
+
+    # ---------------- key 池（depotkeys.db） ----------------
+    async def get_key_pool(self) -> dict:
+        """设置页：key 池现状（条数/时间/大小）+ 刷新进度快照。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR, "refresh": _keypool_snapshot()}
+        try:
+            info = await asyncio.to_thread(depotkeys.pool_info)
+        except Exception as exc:  # noqa: BLE001
+            decky.logger.exception("get_key_pool failed")
+            return {"ok": False, "message": str(exc), "refresh": _keypool_snapshot()}
+        return {"ok": True, "info": info, "refresh": _keypool_snapshot()}
+
+    async def start_key_pool_refresh(self) -> dict:
+        """设置页「刷新 key 池」：后台线程下载 JSON 并重建 depotkeys.db。"""
+        if not _ensure_engine():
+            return {"ok": False, "message": _ENGINE_ERROR}
+        with _KEYPOOL_LOCK:
+            if _KEYPOOL_STATE["phase"] in ("download", "build"):
+                return {"ok": True, "already": True, "refresh": dict(_KEYPOOL_STATE)}
+            _KEYPOOL_STATE.update({
+                "phase": "download", "got": 0, "total": 0, "error": "",
+                "url": "", "count": 0,
+                "started": int(time.time()), "finished": 0,
+            })
+        t = threading.Thread(target=_keypool_worker, name="keypool-refresh", daemon=True)
+        t.start()
+        decky.logger.info("开始刷新 key 池（后台线程）")
+        return {"ok": True, "refresh": _keypool_snapshot()}
+
+    async def key_pool_refresh_status(self) -> dict:
+        """设置页轮询：key 池刷新进度快照。"""
+        return {"ok": True, "refresh": _keypool_snapshot()}
 
     async def _main(self):
         """Decky 生命周期：插件加载完成、开始接收 RPC 之前调用（模板必需）。"""

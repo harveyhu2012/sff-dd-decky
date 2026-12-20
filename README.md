@@ -78,6 +78,9 @@ python -m unittest discover -s tests -v
 >
 > 也可以直接从旧设备或旧 `sff-droiddeck` 拷 `sff_dd/cache/` 下的两个文件。
 > 缺 `depotkeys.db` 时 `pack.ps1` 会直接中止（没有 key 池无法解密 chunk）。
+>
+> 装好插件后在设备「设置」页也能一键刷新：点「刷新 key 池」——后台线程下载 JSON 并重建
+> `depotkeys.db`，界面显示阶段与下载百分比（约 15–60 秒），常驻显示当前条数与更新时间。
 
 ## 打包注意事项
 
