@@ -3,7 +3,7 @@
 
   前置要求：
     1) dist/index.js 已构建（pnpm run build）
-    2) sff_dd/ 引擎目录已复制到本目录（或用 -EngineFrom 指定源路径）
+    2) sff_dd/ 引擎就在本目录（2026-12-20 起随仓库分发；-EngineFrom 仅用于从归档仓库覆盖刷新）
 
   用法：
     powershell -ExecutionPolicy Bypass -File pack.ps1
@@ -55,49 +55,59 @@ if (-not (Test-Path -LiteralPath $distIndex)) {
 $distSize = (Get-Item -LiteralPath $distIndex).Length
 Write-Output ("  OK   dist\index.js  {0:N0} 字节" -f $distSize)
 
-# 引擎目录：每次打包都从源强制刷新（实机教训：只在缺失时复制的话，
-# 源仓库新增的模块永远进不了 zip——register.py 缺失事故的根因）
+# 引擎目录：2026-12-20 起 sff_dd/ 随本仓库分发（已从 sff-droiddeck 并入），
+# 默认直接用本目录的引擎；只有显式 -EngineFrom 时才从外部归档仓库覆盖刷新。
 $engineDst = Join-Path $src 'sff_dd'
-if ([string]::IsNullOrEmpty($EngineFrom)) {
-    # $parent 就是工作区根（d:\code\decksteamtools），sff-droiddeck 在其下
-    $EngineFrom = Join-Path $parent 'sff-droiddeck'
-}
-$engineSrc = Join-Path $EngineFrom 'sff_dd'
-if (-not (Test-Path -LiteralPath $engineSrc)) {
-    Write-Output ''
-    Write-Output ("ERROR: 源引擎目录不存在 {0}" -f $engineSrc)
-    Write-Output '请用 -EngineFrom 指定 sff-droiddeck 项目路径后重试'
-    exit 1
-}
-Write-Output ("  强制刷新引擎 {0} -> {1}" -f $engineSrc, $engineDst)
-if (Test-Path -LiteralPath $engineDst) {
-    Remove-Item -LiteralPath $engineDst -Recurse -Force
-}
-Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
-
-# 复制完整性校验：逐文件比对字节数（实机教训：Copy-Item 偶发产出 0 字节
-# 文件——zip 里的 library.py 曾是 0 字节，设备 import 后 sff_library=None）
-$bad = @()
-Get-ChildItem -LiteralPath $engineSrc -Filter '*.py' -Recurse -File | ForEach-Object {
-    $rel = $_.FullName.Substring($engineSrc.Length + 1)
-    $dstFile = Join-Path $engineDst $rel
-    if (-not (Test-Path -LiteralPath $dstFile)) {
-        $bad += "$rel (缺失)"
-    } elseif ((Get-Item -LiteralPath $dstFile).Length -ne $_.Length) {
-        $bad += "$rel (大小 $((Get-Item -LiteralPath $dstFile).Length) != $($_.Length))"
+$engineSrc = ''
+$engineRefreshed = $false
+if (-not [string]::IsNullOrEmpty($EngineFrom)) {
+    $engineSrc = Join-Path $EngineFrom 'sff_dd'
+    if (-not (Test-Path -LiteralPath $engineSrc)) {
+        Write-Output ''
+        Write-Output ("ERROR: 源引擎目录不存在 {0}" -f $engineSrc)
+        Write-Output '请用 -EngineFrom 指定含 sff_dd 的项目路径后重试'
+        exit 1
     }
+    Write-Output ("  刷新引擎 {0} -> {1}" -f $engineSrc, $engineDst)
+    if (Test-Path -LiteralPath $engineDst) {
+        Remove-Item -LiteralPath $engineDst -Recurse -Force
+    }
+    Copy-Item -LiteralPath $engineSrc -Destination $engineDst -Recurse -Force
+    $engineRefreshed = $true
 }
-if ($bad.Count -gt 0) {
-    Write-Output 'ERROR: 引擎复制不完整：'
-    $bad | ForEach-Object { Write-Output ("  " + $_) }
+if (-not (Test-Path -LiteralPath $engineDst)) {
+    Write-Output ''
+    Write-Output ("ERROR: 缺少引擎目录 {0}" -f $engineDst)
+    Write-Output '本仓库应自带 sff_dd/；若缺失请 git checkout -- sff_dd，或用 -EngineFrom 指定'
     exit 1
 }
-# 确认新引擎的关键模块在（升级完整性哨兵）
+if (-not $engineRefreshed) {
+    Write-Output ("  使用本仓库内引擎 {0}" -f $engineDst)
+} else {
+    # 复制完整性校验：逐文件比对字节数（实机教训：Copy-Item 偶发产出 0 字节
+    # 文件——zip 里的 library.py 曾是 0 字节，设备 import 后 sff_library=None）
+    $bad = @()
+    Get-ChildItem -LiteralPath $engineSrc -Filter '*.py' -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($engineSrc.Length + 1)
+        $dstFile = Join-Path $engineDst $rel
+        if (-not (Test-Path -LiteralPath $dstFile)) {
+            $bad += "$rel (缺失)"
+        } elseif ((Get-Item -LiteralPath $dstFile).Length -ne $_.Length) {
+            $bad += "$rel (大小 $((Get-Item -LiteralPath $dstFile).Length) != $($_.Length))"
+        }
+    }
+    if ($bad.Count -gt 0) {
+        Write-Output 'ERROR: 引擎复制不完整：'
+        $bad | ForEach-Object { Write-Output ("  " + $_) }
+        exit 1
+    }
+    Write-Output '  OK   引擎复制完整性校验通过'
+}
+# 确认引擎的关键模块在（升级完整性哨兵）
 if (-not (Test-Path -LiteralPath (Join-Path $engineDst 'register.py'))) {
-    Write-Output 'ERROR: 源引擎缺 register.py（sff-droiddeck 需要先提交该模块）'
+    Write-Output 'ERROR: 引擎缺 register.py（升级完整性哨兵）'
     exit 1
 }
-Write-Output '  OK   引擎复制完整性校验通过'
 $engineFiles = (Get-ChildItem -LiteralPath $engineDst -Filter '*.py' -File).Count
 if ($engineFiles -lt 10) {
     Write-Output ("ERROR: 引擎目录不完整（只有 {0} 个 .py，应有 17 个左右）" -f $engineFiles)
@@ -132,7 +142,7 @@ if (Test-Path -LiteralPath $pycache) { Remove-Item -LiteralPath $pycache -Recurs
 $db = Join-Path $stagedEngine 'cache\depotkeys.db'
 if (-not (Test-Path -LiteralPath $db)) {
     Write-Output 'ERROR: 引擎缺 cache\depotkeys.db（key 池）。没有它无法解密 chunk。'
-    Write-Output '  请先在 PC 上生成：python -m sff_dd.depotkeys（在 sff-droiddeck 目录）'
+    Write-Output '  请先生成 key 池：python -m sff_dd.depotkeys（在 sff-dd-decky 目录）'
     exit 1
 }
 Write-Output '  OK   key 池 depotkeys.db 已包含，冗余 JSON 已排除'

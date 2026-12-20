@@ -8,8 +8,9 @@ trace.txt
 build_out.txt
 engine_import_error.log
 
-# 引擎目录是打包时从 sff-droiddeck 复制的副本，源在 ../sff-droiddeck/sff_dd
-sff_dd/
+# 引擎 sff_dd/ 已随本仓库分发（2026-12-20 从 sff-droiddeck 并入）。
+# 只忽略可再生的缓存：depotkeys.db（~40MB）与 fallback_depotkeys.json（~66MB）不进 git
+sff_dd/cache/
 
 lib-cov
 *.seed

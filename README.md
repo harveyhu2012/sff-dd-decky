@@ -3,9 +3,9 @@
 DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
 
 > 由 [`decky-manifest-downloader`](https://github.com/Hintay/decky-manifest-downloader) 的壳改造而来，
-> 下载引擎复用 [`sff-droiddeck/sff_dd/`](../sff-droiddeck/sff_dd)（纯标准库）。
-> 决策与实施细节见 [`plans/sff-dd-decky-换壳计划.md`](../plans/sff-dd-decky-换壳计划.md)、
-> [`sff-droiddeck/docs/决策记录.md`](../sff-droiddeck/docs/决策记录.md)。
+> 下载引擎 [`sff_dd/`](sff_dd)（纯标准库）**已随本仓库分发**（2026-12-20 从 `sff-droiddeck` 并入）。
+> 设计与实测记录见 [`docs/决策记录.md`](docs/决策记录.md)、[`docs/半移植方案.md`](docs/半移植方案.md)、[`docs/README.md`](docs/README.md)；
+> 换壳计划 [`plans/sff-dd-decky-换壳计划.md`](../plans/sff-dd-decky-换壳计划.md) 属本地工作区文档，未随仓库分发。
 
 ## 功能（v0.1.11，2026-12-19）
 
@@ -53,10 +53,11 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
 pnpm install
 pnpm run build          # 产出 dist/index.js
 powershell -ExecutionPolicy Bypass -File pack.ps1
-# 产物：d:\code\decksteamtools\sff-dd-decky-<buildid>.zip（自动从 sff-droiddeck 复制 sff_dd 引擎）
+# 产物：d:\code\decksteamtools\sff-dd-decky-<buildid>.zip（引擎 sff_dd/ 已在仓库内，无需再复制）
 ```
 
 `pack.ps1` 每次打包自动递增 `package.json` 的 patch 版本，并重写 `src/index.tsx` 的 `VERSION` / `BUILD_ID`。
+`-EngineFrom <path>` 仅在需要从旧的 `sff-droiddeck` 归档仓库覆盖刷新引擎时使用；默认直接用本目录 `sff_dd/`。
 
 Python 单测（离线）：
 
@@ -64,11 +65,35 @@ Python 单测（离线）：
 python -m unittest discover -s tests -v
 ```
 
+> 仓库**不含** key 池缓存 `sff_dd/cache/`（`depotkeys.db` 约 40 MB，已 gitignore）。clone 后首次打包前生成一次：
+>
+> ```powershell
+> cd sff-dd-decky
+> python -m sff_dd.depotkeys
+> ```
+>
+> 缺它 `pack.ps1` 会直接中止（没有 key 池无法解密 chunk）。
+
 ## 打包注意事项
 
 - `pack.ps1` 必须保存为 **UTF-8 with BOM**（PowerShell 5.1 无 BOM 按 GBK 解析中文注释会报语法错误，与 slssteam-decky/pack-decky.ps1 同坑）。
-- 引擎 key 池 `sff_dd/cache/depotkeys.db`（约 40 MB）**必须随包**；`fallback_depotkeys.json` 是它的冗余源，打包脚本会自动排除。
+- 引擎 key 池 `sff_dd/cache/depotkeys.db`（约 40 MB，本地生成、不进 git）**必须随包**；`fallback_depotkeys.json` 是它的冗余源，打包脚本会自动排除。
 - 装机后先看「设置」页：引擎 / Steam / SLS 三行应为绿色标签。
+
+## 目录与文档
+
+```text
+sff-dd-decky/
+├─ main.py / job_manager.py / manifest_tools.py   # 插件后端（Decky 以 root 在 guest 内运行）
+├─ sff_dd/                                        # 下载引擎（2026-12-20 从 sff-droiddeck 并入，纯标准库）
+│  └─ cache/                                      # key 池缓存（本地生成，gitignore）
+├─ docs/                                          # 设计与实测记录（同样来自 sff-droiddeck）
+├─ src/ + dist/                                   # 前端（pnpm run build → dist/index.js）
+├─ tests/                                         # 离线单测（插件 + 引擎）
+└─ pack.ps1                                       # 打包脚本
+```
+
+> `sff-droiddeck/` 本地目录保留为**只读归档**（Tkinter 旧 GUI `sff-dd.sh` 已停止演进）。
 
 ## 安装
 

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """长任务管理（安装 / 卸载 / 清理）+ 中断持久化。
 
-设计来源：plans/sff-dd-decky-换壳计划.md §3.2，以及
-sff-droiddeck/docs/FlSteamLua借鉴分析.md 第三节的 TaskCenter 模型。
+设计来源：plans/sff-dd-decky-换壳计划.md §3.2（本地工作区文档），以及
+docs/FlSteamLua借鉴分析.md 第三节的 TaskCenter 模型。
 
 职责：
   * 在工作线程中跑长任务（下载安装 GB 级内容），绝不阻塞 Decky 的 asyncio 事件循环；

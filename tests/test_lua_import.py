@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """论坛 lua 导入（用户 key 库 + preview/import RPC）单测。
 
-stub decky 模块，不需要 Decky 环境；lua 解析直接用 sff-droiddeck 的引擎模块。
+stub decky 模块，不需要 Decky 环境；lua 解析直接用本仓库的 sff_dd 引擎模块。
 """
 
 import asyncio
@@ -35,9 +35,7 @@ if "decky" not in sys.modules:
 
 import main  # noqa: E402
 
-# 引擎从 sff-droiddeck 导入（避免命中包内旧副本）
-if str(_WORKSPACE / "sff-droiddeck") not in sys.path:
-    sys.path.insert(0, str(_WORKSPACE / "sff-droiddeck"))
+# 引擎就在本仓库（2026-12-20 起 sff_dd 并入本插件目录；上面已把 _PLUGIN_ROOT 插入 sys.path）
 from sff_dd import appinfo as engine_appinfo  # noqa: E402
 from sff_dd import lua_parse  # noqa: E402
 from sff_dd import manifest as engine_manifest  # noqa: E402

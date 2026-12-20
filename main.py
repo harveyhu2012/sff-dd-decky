@@ -4,7 +4,7 @@
 由 decky-manifest-downloader 壳改造而来（plans/sff-dd-decky-换壳计划.md）：
   * 删除了 Hubcap / Ryuu / ManifestHub2 key 与 CDP 浏览器取 key 全部逻辑（本项目免 key）；
   * 保留 steamcmd AppInfo 查询（含 DLC depot 处理）；
-  * 下载执行换成 sff_dd.pipeline（纯标准库下载引擎，见 ../sff-droiddeck/）；
+  * 下载执行换成 sff_dd.pipeline（纯标准库下载引擎，就在本仓库 sff_dd/）；
   * 长任务用 job_manager.py 管理，asyncio.to_thread 桥接。
 
 与上游的差异点都用「SFF:」注释标注。
