@@ -1256,6 +1256,115 @@ class DepotKeysTest(unittest.TestCase):
                     db_path=Path(td) / "x.db",
                     json_path=Path(td) / "nope.json")
 
+    # ---- 命令行入口（python -m sff_dd.depotkeys）与下载校验 ----
+
+    @staticmethod
+    def _sample_json(n=1200):
+        data = {}
+        for i in range(n):
+            data[str(1000 + i)] = {
+                "key": "%064x" % (i + 1),
+                "name": "depot-%d" % i,
+                "kind": "depot",
+                "parent_appid": "",
+            }
+        return data
+
+    def test_validate_provider_data_ok_and_bad(self):
+        data = self._sample_json()
+        self.assertEqual(depotkeys._validate_provider_data(data), 1200)
+        # 顶层不是 dict
+        with self.assertRaises(ValueError):
+            depotkeys._validate_provider_data([1, 2, 3])
+        # 条目过少
+        with self.assertRaises(ValueError):
+            depotkeys._validate_provider_data({"1": {"key": "aa" * 32}})
+        # 样 key 非法（不是 64 位 hex）
+        bad = {str(1000 + i): {"key": "zz" * 32} for i in range(1200)}
+        with self.assertRaises(ValueError):
+            depotkeys._validate_provider_data(bad)
+
+    def test_download_provider_atomic_write(self):
+        raw = json.dumps(self._sample_json()).encode("utf-8")
+
+        class _Resp(object):
+            def __init__(self, body):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "fallback_depotkeys.json"
+            with mock.patch.object(depotkeys, "default_json", return_value=jpath), \
+                 mock.patch.object(depotkeys.urllib.request, "urlopen",
+                                   return_value=_Resp(raw)):
+                res = depotkeys.download_provider(
+                    urls=["https://example.invalid/keys.json"], timeout=1)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 1200)
+            self.assertEqual(res["url"], "https://example.invalid/keys.json")
+            self.assertTrue(jpath.is_file())
+            self.assertEqual(jpath.read_bytes(), raw)
+            # 原子写：不应残留 .tmp
+            self.assertFalse((Path(td) / "fallback_depotkeys.json.tmp").exists())
+
+    def test_download_provider_bad_payload_keeps_old(self):
+        class _Resp(object):
+            def __init__(self, body):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "fallback_depotkeys.json"
+            jpath.write_text('{"1": {"key": "' + ("aa" * 32) + '"}}', encoding="utf-8")
+            before = jpath.read_bytes()
+            with mock.patch.object(depotkeys, "default_json", return_value=jpath), \
+                 mock.patch.object(depotkeys.urllib.request, "urlopen",
+                                   return_value=_Resp(b"[1, 2, 3]")):
+                with self.assertRaises(RuntimeError):
+                    depotkeys.download_provider(
+                        urls=["https://example.invalid/bad.json"], timeout=1)
+            self.assertEqual(jpath.read_bytes(), before)
+
+    def test_cli_info_and_build_missing_json(self):
+        import io as _io
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "fallback_depotkeys.json"
+            dpath = Path(td) / "depotkeys.db"
+            buf = _io.StringIO()
+            with mock.patch.object(depotkeys, "default_json", return_value=jpath), \
+                 mock.patch.object(depotkeys, "default_db", return_value=dpath), \
+                 mock.patch.object(sys, "stdout", buf):
+                self.assertEqual(depotkeys.main(["info"]), 0)
+            text = buf.getvalue()
+            self.assertIn("key 池状态", text)
+            self.assertIn("不存在", text)
+            # JSON 缺失时 build 返回 2（并提示先 download）
+            err = _io.StringIO()
+            with mock.patch.object(depotkeys, "default_json", return_value=jpath), \
+                 mock.patch.object(depotkeys, "default_db", return_value=dpath), \
+                 mock.patch.object(sys, "stderr", err):
+                self.assertEqual(depotkeys.main(["build"]), 2)
+            self.assertIn("download", err.getvalue())
+            # 未知子命令返回 2
+            with mock.patch.object(sys, "stderr", _io.StringIO()):
+                self.assertEqual(depotkeys.main(["nope"]), 2)
+
 
 class LuaParseTest(unittest.TestCase):
     """论坛 lua（SteamTools 语法）静态解析。"""

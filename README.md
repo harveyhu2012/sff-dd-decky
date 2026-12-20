@@ -65,14 +65,19 @@ Python 单测（离线）：
 python -m unittest discover -s tests -v
 ```
 
-> 仓库**不含** key 池缓存 `sff_dd/cache/`（`depotkeys.db` 约 40 MB，已 gitignore）。clone 后首次打包前生成一次：
+> 仓库**不含** key 池缓存 `sff_dd/cache/`（`fallback_depotkeys.json` 约 64 MB、`depotkeys.db` 约 40 MB，已 gitignore）。
+> clone 后首次打包前补一次（纯标准库，PC 或设备上都能跑）：
 >
 > ```powershell
 > cd sff-dd-decky
-> python -m sff_dd.depotkeys
+> python -m sff_dd.depotkeys download   # 从公开源下载 key 池 JSON 并生成 depotkeys.db
+> # 已有 fallback_depotkeys.json 时只需：
+> python -m sff_dd.depotkeys build      # 只把 JSON 转成 depotkeys.db
+> python -m sff_dd.depotkeys info       # 查看当前条数 / 更新时间
 > ```
 >
-> 缺它 `pack.ps1` 会直接中止（没有 key 池无法解密 chunk）。
+> 也可以直接从旧设备或旧 `sff-droiddeck` 拷 `sff_dd/cache/` 下的两个文件。
+> 缺 `depotkeys.db` 时 `pack.ps1` 会直接中止（没有 key 池无法解密 chunk）。
 
 ## 打包注意事项
 
