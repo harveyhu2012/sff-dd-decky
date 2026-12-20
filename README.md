@@ -100,6 +100,10 @@ sff-dd-decky/
 1. 把 `sff-dd-decky-<buildid>.zip` 传到手机
 2. DroidDeck → More → Decky → 插件 → **从 ZIP 安装**
 
-## License
+## License 与致谢
 
-GPL-3.0-or-later（沿用上游壳与 sff_dd 的许可证）。
+[GPL-3.0-or-later](LICENSE)（沿用上游壳与 sff_dd 的许可证）。
+
+- **壳**：来自 [`Hintay/decky-manifest-downloader`](https://github.com/Hintay/decky-manifest-downloader)（GPL-3.0）——借鉴其 Decky 插件工程结构、部分 UI 组件与后端骨架；
+- **引擎**：`sff_dd/` 为本项目自研（原 `sff-droiddeck` 仓库，现随本仓库分发；纯标准库，直连 CDN 下载与解密）；
+- 另有设计参考 Windows 版 SFF 与 FlSteamLua，见 [`docs/`](docs/README.md)。
