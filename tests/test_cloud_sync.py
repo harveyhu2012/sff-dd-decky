@@ -1031,6 +1031,81 @@ class InstallDirRootTest(unittest.TestCase):
                 dav.files)
 
 
+class RootNumberDirTest(unittest.TestCase):
+    """0.1.34：有 root 编号时按「root → 精确目录」定位（回退才盲搜）。
+
+    root 编号（Windows 枚举）：2=WinMyDocuments、3=WinAppDataLocal、
+    4=WinAppDataRoaming、9=WinSavedGames、10=WinProgramData、12=LocalLow。
+    """
+
+    def _seed(self, td, appid="900001"):
+        steam = Path(td) / "Steam"
+        user = (steam / "steamapps" / "compatdata" / appid / "pfx"
+                / "drive_c" / "users" / "steamuser")
+        (user / "AppData" / "Local" / "G").mkdir(parents=True)
+        (user / "AppData" / "Roaming" / "G").mkdir(parents=True)
+        (user / "My Documents" / "G").mkdir(parents=True)
+        (steam / "steamapps" / "compatdata" / appid / "pfx"
+         / "drive_c" / "ProgramData" / "G").mkdir(parents=True)
+        (user / "AppData" / "Local" / "G" / "same.dat").write_bytes(b"LOCAL")
+        (user / "AppData" / "Roaming" / "G" / "same.dat").write_bytes(b"ROAMING")
+        (user / "My Documents" / "G" / "doc.dat").write_bytes(b"DOC")
+        (steam / "steamapps" / "compatdata" / appid / "pfx"
+         / "drive_c" / "ProgramData" / "G" / "pd.dat").write_bytes(b"PD")
+        return steam, user
+
+    def _write_rc(self, steam, appid, entries):
+        ud = steam / "userdata" / "1741611280" / appid
+        ud.mkdir(parents=True, exist_ok=True)
+        lines = ['"%s"' % appid, "{", '\t"ChangeNumber"\t\t"0"']
+        for rel, root in entries:
+            lines += ['\t"%s"' % rel, "\t{", '\t\t"root"\t\t"%s"' % root,
+                      '\t\t"size"\t\t"1"', "\t}"]
+        lines.append("}")
+        (ud / "remotecache.vdf").write_text("\n".join(lines) + "\n",
+                                            encoding="utf-8")
+
+    def test_root4_picks_roaming_when_same_rel_exists_in_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, user = self._seed(td)
+            self._write_rc(steam, "900001", [("G/same.dat", "4")])
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "900001")
+            self.assertEqual(files.get("G/same.dat"),
+                             user / "AppData" / "Roaming" / "G" / "same.dat")
+
+    def test_root3_picks_local_when_same_rel_exists_in_roaming(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, user = self._seed(td)
+            self._write_rc(steam, "900001", [("G/same.dat", "3")])
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "900001")
+            self.assertEqual(files.get("G/same.dat"),
+                             user / "AppData" / "Local" / "G" / "same.dat")
+
+    def test_root10_programdata(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, _user = self._seed(td)
+            self._write_rc(steam, "900001", [("G/pd.dat", "10")])
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "900001")
+            self.assertIn("G/pd.dat", files)
+            self.assertIn("ProgramData", str(files["G/pd.dat"]).replace("\\", "/"))
+
+    def test_root2_my_documents(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, user = self._seed(td)
+            self._write_rc(steam, "900001", [("G/doc.dat", "2")])
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "900001")
+            self.assertEqual(files.get("G/doc.dat"),
+                             user / "My Documents" / "G" / "doc.dat")
+
+    def test_autocloud_target_root10_programdata(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, _user = self._seed(td)
+            target = cloud_sync.autocloud_target(
+                steam, "900001", "G/NEW.dat", "10")
+            norm = str(target).replace("\\", "/")
+            self.assertTrue(norm.endswith("drive_c/ProgramData/G/NEW.dat"), norm)
+
+
 class RemoteAppidsTest(unittest.TestCase):
     def test_list_remote_appids(self):
         dav = FakeDav()

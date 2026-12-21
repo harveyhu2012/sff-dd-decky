@@ -721,23 +721,100 @@ def game_installdir(steam_root, appid):
     return install
 
 
+# 0.1.34：Auto-Cloud root 编号 → Proton 前缀内目录（Windows 的
+# ERemoteStorageFileRoot 枚举，见 CloudRedirect 的 steam_root_ids.h / IDA 反查）：
+#   1=GameInstall、2=WinMyDocuments、3=WinAppDataLocal、4=WinAppDataRoaming、
+#   9=WinSavedGames、10=WinProgramData、12=WinAppDataLocalLow、18=WindowsHome
+# 值是相对 pfx/drive_c 的模板。有 root 就按它精确找/落盘（同一 rel 在多个 root
+# 下都有时不会找错）；没 root（旧 manifest）才回退盲搜目录。
+_ROOT_DIRS = {
+    "1": "GameInstall",
+    "2": ("users/{user}/My Documents", "users/{user}/Documents"),
+    "3": ("users/{user}/AppData/Local",
+          "users/{user}/Local Settings/Application Data"),
+    "4": ("users/{user}/AppData/Roaming",
+          "users/{user}/Application Data"),
+    "9": ("users/{user}/Saved Games",),
+    "10": ("ProgramData",),
+    "12": ("users/{user}/AppData/LocalLow",),
+    "18": ("users/{user}",),
+}
+
+
+def _pfx_user_names(steam_root, appid):
+    """pfx 里的 Windows 用户目录名（steamuser 优先，其次其它）。"""
+    base = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
+            / "pfx" / "drive_c" / "users")
+    try:
+        names = sorted(p.name for p in base.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    if "steamuser" in names:
+        names.remove("steamuser")
+        names.insert(0, "steamuser")
+    return names
+
+
+def _autocloud_root_dirs(steam_root, appid, root):
+    """按 Auto-Cloud root 编号给出「精确的本地目录」候选（可能为空列表）。"""
+    spec = _ROOT_DIRS.get(str(root or ""))
+    if not spec:
+        return []
+    if spec == "GameInstall":
+        install = game_installdir(steam_root, appid)
+        return [install] if install is not None else []
+    drive_c = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
+               / "pfx" / "drive_c")
+    users = _pfx_user_names(steam_root, appid) or ["steamuser"]
+    out = []
+    for tpl in spec:
+        if "{user}" in tpl:
+            for user in users:
+                cand = drive_c / tpl.format(user=user)
+                if cand not in out:
+                    out.append(cand)
+        else:
+            cand = drive_c / tpl
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _autocloud_search_roots(steam_root, appid, include_user=True):
-    """Auto-Cloud 文件可能的根：pfx 里的候选目录 + 游戏安装目录（root 1）。"""
+    """Auto-Cloud 文件可能的根（没 root 提示时的盲搜）：pfx 候选目录 +
+    drive_c/ProgramData + 游戏安装目录（root 1）。"""
     roots = list(_autocloud_user_roots(steam_root, appid,
                                        include_user=include_user))
-    install = game_installdir(steam_root, appid)
-    if install is not None and install not in roots:
-        roots.append(install)
+    candidates = [game_installdir(steam_root, appid)]
+    try:
+        candidates.append(
+            Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
+            / "pfx" / "drive_c" / "ProgramData")
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand is None or cand in roots:
+            continue
+        try:
+            if cand.is_dir():
+                roots.append(cand)
+        except OSError:
+            continue
     return roots
 
 
-def locate_autocloud_file(steam_root, appid, rel):
-    """按相对路径在 Proton 前缀 / 游戏安装目录里找 Auto-Cloud 真实文件；找不到返回 None。"""
+def locate_autocloud_file(steam_root, appid, rel, root=""):
+    """按相对路径找 Auto-Cloud 真实文件；找不到返回 None。
+
+    0.1.34：给了 root 编号就先按「root → 精确目录」找，找不到再回退盲搜。
+    """
     rel = _safe_rel(rel)
     if not rel:
         return None
-    for root in _autocloud_search_roots(steam_root, appid):
-        cand = root / rel
+    bases = _autocloud_root_dirs(steam_root, appid, root) \
+        + _autocloud_search_roots(steam_root, appid)
+    for base in bases:
+        cand = base / rel
         try:
             if cand.is_file():
                 return cand
@@ -746,7 +823,7 @@ def locate_autocloud_file(steam_root, appid, rel):
     return None
 
 
-def locate_autocloud_parent(steam_root, appid, rel):
+def locate_autocloud_parent(steam_root, appid, rel, root=""):
     """无 root 提示时（旧版 manifest）：rel 的父目录若已在某个候选根下存在，
     就认为这个 Auto-Cloud 文件的落点在那里（如 pfx 里已有
     ``.../AppData/LocalLow/<公司>/<游戏>/steam_autocloud.vdf``，或安装目录里
@@ -756,10 +833,12 @@ def locate_autocloud_parent(steam_root, appid, rel):
     if not rel or "/" not in rel:
         return None
     parent_rel = rel.rsplit("/", 1)[0]
-    for root in _autocloud_search_roots(steam_root, appid):
+    bases = _autocloud_root_dirs(steam_root, appid, root) \
+        + _autocloud_search_roots(steam_root, appid)
+    for base in bases:
         try:
-            if (root / parent_rel).is_dir():
-                return root / rel
+            if (base / parent_rel).is_dir():
+                return base / rel
         except OSError:
             continue
     return None
@@ -799,33 +878,28 @@ def autocloud_target(steam_root, appid, rel, root_hint=""):
     """拉取时 Auto-Cloud 文件的落盘目标。
 
     顺序：文件已存在 → 用它；rel 的父目录已存在（Auto-Cloud 痕迹）→ 用它；
-    root 1（安装目录）→ 游戏安装目录；否则按 root 编号映射
-    （12→LocalLow / 9→Saved Games / 8→Roaming）；再兜底 LocalLow。
+    root 编号 → 精确目录（`_ROOT_DIRS`，含 root 1 安装目录）；
+    否则沿用旧 root 映射 / LocalLow 兜底。
     """
-    existing = locate_autocloud_file(steam_root, appid, rel)
+    existing = locate_autocloud_file(steam_root, appid, rel, root_hint)
     if existing is not None:
         return existing
-    by_parent = locate_autocloud_parent(steam_root, appid, rel)
+    by_parent = locate_autocloud_parent(steam_root, appid, rel, root_hint)
     if by_parent is not None:
         return by_parent
-    if str(root_hint) == "1":
-        install = game_installdir(steam_root, appid)
-        if install is not None:
-            return install / _safe_rel(rel)
+    rel = _safe_rel(rel)
+    dirs = _autocloud_root_dirs(steam_root, appid, str(root_hint))
+    if dirs:
+        return dirs[0] / rel
     base = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
             / "pfx" / "drive_c" / "users")
-    # 实测：12 = AppData/LocalLow（Animal Well）、9 = Saved Games（Hades II）
+    # 兜底（root 未知）：沿用旧映射
     root_map = {"12": "AppData/LocalLow", "9": "Saved Games",
                 "8": "AppData/Roaming"}
     sub = root_map.get(str(root_hint), "AppData/LocalLow")
-    user = "steamuser"
-    try:
-        names = [p.name for p in base.iterdir() if p.is_dir()]
-        if names:
-            user = "steamuser" if "steamuser" in names else sorted(names)[0]
-    except OSError:
-        pass
-    return base / user / sub / _safe_rel(rel)
+    names = _pfx_user_names(steam_root, appid)
+    user = names[0] if names else "steamuser"
+    return base / user / sub / rel
 
 
 def resolve_local_files(steam_root, account, appid):
@@ -851,7 +925,8 @@ def resolve_local_files(steam_root, account, appid):
             if cand.is_file():
                 out[rel] = cand
         else:
-            cand = locate_autocloud_file(steam_root, appid, rel)
+            cand = locate_autocloud_file(steam_root, appid, rel,
+                                         root=entry["root"])
             if cand is not None:
                 out[rel] = cand
     if not out:
