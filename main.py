@@ -1323,42 +1323,126 @@ def _vdf_child(node, name):
     return None
 
 
+# 0.1.29：localconfig.vdf 解析缓存 {(路径, mtime_ns, 大小): {appid: True}}
+_LOCALCONFIG_CACHE = {}
+_LOCALCONFIG_LOCK = threading.Lock()
+# 0.1.29：ACF InstalledDepots 缓存 {steam_root: (时间戳, {appid: {depot: gid}})}
+_ACF_DEPOTS_CACHE = {}
+_ACF_DEPOTS_LOCK = threading.Lock()
+_ACF_DEPOTS_TTL = 60.0
+
+
+def _steam_cloud_enabled_map(steam_root):
+    """一次性解析所有账号的 ``localconfig.vdf`` → ``{appid: True}``。
+
+    只收「云开关为 1」的游戏。0.1.29 之前是每查一个 appid 就把几 MB 的
+    localconfig.vdf 重新解析一遍（N 个 appid × M 个账号），存档同步页
+    因此要卡好几秒；现在每个文件只解析一次并按 (路径, mtime) 缓存。
+    """
+    out = {}
+    if not steam_root:
+        return out
+    try:
+        from sff_dd import vdf as _vdf
+    except Exception:
+        return out
+    userdir = os.path.join(str(steam_root), "userdata")
+    try:
+        names = sorted(os.listdir(userdir))
+    except OSError:
+        return out
+    for acc in names:
+        if not acc.isdigit():
+            continue
+        path = os.path.join(userdir, acc, "config", "localconfig.vdf")
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        key = (path, int(getattr(st, "st_mtime_ns", 0)), int(st.st_size))
+        with _LOCALCONFIG_LOCK:
+            cached = _LOCALCONFIG_CACHE.get(key)
+        if cached is None:
+            cached = {}
+            try:
+                data = _vdf.load(path)
+            except Exception:
+                data = None
+            # 真实 localconfig.vdf 顶层是 "UserLocalConfigStore"（vdf.load 不剥壳）；
+            # 0.1.29 顺带修掉旧实现直接从顶层找 "Software" → 永远 False 的问题。
+            bases = []
+            wrapped = _vdf_child(data, "UserLocalConfigStore")
+            if isinstance(wrapped, dict):
+                bases.append(wrapped)
+            if isinstance(data, dict):
+                bases.append(data)
+            node = None
+            for base in bases:
+                cur = base
+                for name in ("Software", "Valve", "Steam", "apps"):
+                    cur = _vdf_child(cur, name)
+                    if cur is None:
+                        break
+                if isinstance(cur, dict):
+                    node = cur
+                    break
+            if isinstance(node, dict):
+                for appid, app_node in node.items():
+                    if not str(appid).isdigit() or not isinstance(app_node, dict):
+                        continue
+                    for k, v in app_node.items():
+                        if "cloud" in str(k).lower() and str(v).strip() == "1":
+                            cached[str(appid)] = True
+                            break
+            with _LOCALCONFIG_LOCK:
+                if len(_LOCALCONFIG_CACHE) >= 16:
+                    _LOCALCONFIG_CACHE.clear()
+                _LOCALCONFIG_CACHE[key] = cached
+        out.update(cached)
+    return out
+
+
 def _steam_cloud_enabled(steam_root, appid):
-    """``userdata/<acct>/config/localconfig.vdf`` 里该 app 的云开关是否为 1。
+    """单个 appid 的云开关（0.1.29 起走一次性解析 + 缓存）。
 
     读不到 / 没这个游戏 / 没 cloud 相关键 → 返回 False。
     """
     try:
-        from sff_dd import vdf as _vdf
+        return bool(_steam_cloud_enabled_map(steam_root).get(str(appid)))
     except Exception:
         return False
-    try:
-        userdir = os.path.join(str(steam_root), "userdata")
-        if not os.path.isdir(userdir):
-            return False
-        for acc in sorted(os.listdir(userdir)):
-            if not acc.isdigit():
-                continue
-            path = os.path.join(userdir, acc, "config", "localconfig.vdf")
-            if not os.path.isfile(path):
-                continue
+
+
+def _acf_depots_for(steam_root, appids):
+    """批量读 ACF 的 InstalledDepots → ``{appid: {depot: gid}}``（60 秒整表缓存）。
+
+    ``list_acf_depots`` 每次都要重读 libraryfolders.vdf 再逐库找 ACF；
+    几十个 appid 就等于把库目录扫几十遍，这里缓存住避免重复 IO。
+    """
+    out = {}
+    if not steam_root:
+        return out
+    key = str(steam_root)
+    now = time.time()
+    with _ACF_DEPOTS_LOCK:
+        cached = _ACF_DEPOTS_CACHE.get(key)
+        if cached and now - float(cached[0]) < _ACF_DEPOTS_TTL:
+            table = cached[1]
+        else:
+            table = {}
+            _ACF_DEPOTS_CACHE[key] = (now, table)
+    for appid in appids or []:
+        appid = str(appid)
+        if appid not in table:
+            depots = {}
             try:
-                data = _vdf.load(path)
+                if sff_library is not None:
+                    depots = sff_library.list_acf_depots(steam_root, appid) or {}
             except Exception:
-                continue
-            node = data
-            for key in ("Software", "Valve", "Steam", "apps", str(appid)):
-                node = _vdf_child(node, key)
-                if node is None:
-                    break
-            if not isinstance(node, dict):
-                continue
-            for key, value in node.items():
-                if "cloud" in str(key).lower() and str(value).strip() == "1":
-                    return True
-        return False
-    except Exception:
-        return False
+                depots = {}
+            table[appid] = depots
+        out[appid] = table[appid]
+    return out
 
 
 def _cloud_owned_map(steam_root, sls_dir, appids):
@@ -1367,6 +1451,9 @@ def _cloud_owned_map(steam_root, sls_dir, appids):
     主判据：该游戏 ACF 的 depot 命中 SLSsteam ``ManifestIds`` 版本锁
             （sff_dd 装的「假装拥有」都会写）；不命中 → 视为真拥有。
     辅助：``localconfig.vdf`` 里云开关为 1 → 直接判真拥有。
+
+    0.1.29：localconfig.vdf **只解析一次**（原来每个 appid 重读一遍），
+    ACF depots 走 60 秒整表缓存。
     """
     pinned = set()
     try:
@@ -1374,16 +1461,13 @@ def _cloud_owned_map(steam_root, sls_dir, appids):
         pinned = set(str(k) for k in (_sls.list_manifest_ids(sls_dir) or {}).keys())
     except Exception:
         pinned = set()
+    cloud_map = _steam_cloud_enabled_map(steam_root) if steam_root else {}
+    depots_map = _acf_depots_for(steam_root, appids) if steam_root else {}
     out = {}
     for appid in appids or []:
         appid = str(appid)
-        depots = {}
-        try:
-            if sff_library is not None and steam_root:
-                depots = sff_library.list_acf_depots(steam_root, appid) or {}
-        except Exception:
-            depots = {}
-        cloud_on = _steam_cloud_enabled(steam_root, appid) if steam_root else False
+        depots = depots_map.get(appid) or {}
+        cloud_on = bool(cloud_map.get(appid))
         if pinned:
             out[appid] = bool(cloud_sync.steam_owned_state(
                 pinned, depots, cloud_enabled=cloud_on))
@@ -2416,8 +2500,15 @@ class Plugin:
                     client = None
 
             def _build():
+                t0 = time.time()
                 overview = cloud_sync.build_overview(steam_root, client)
+                t1 = time.time()
                 backups = cloud_sync.list_backups(_cloud_backup_dir())
+                t2 = time.time()
+                # 0.1.29：耗时日志 —— 页面卡顿时能直接从 Decky 日志看瓶颈在哪一段
+                decky.logger.info(
+                    "[云同步] 总览耗时 %.2fs（%d 行）/ 备份耗时 %.2fs（%d 条）",
+                    t1 - t0, len(overview.get("rows") or []), t2 - t1, len(backups))
                 return overview, backups[:50]
 
             overview, backups = await asyncio.to_thread(_build)
@@ -2426,9 +2517,12 @@ class Plugin:
             rows = overview.get("rows") or []
             # 0.1.21：Steam 真拥有 → 自动禁用（除非用户手动强制）；正在运行 → 标记（禁用拉取）
             appids = sorted({str(r.get("appid")) for r in rows if r.get("appid")})
+            t_owned = time.time()
             try:
                 owned_map = await asyncio.to_thread(
                     _cloud_owned_map, steam_root, detect_sls_dir(), appids)
+                decky.logger.info("[云同步] 真拥有判定耗时 %.2fs（%d 个 appid）",
+                                  time.time() - t_owned, len(appids))
             except Exception:
                 owned_map = {}
             forced = _cloud_force_appids(conf)

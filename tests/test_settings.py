@@ -92,5 +92,51 @@ class SettingsTest(unittest.TestCase):
         self.assertTrue(b.endswith("646570"))
 
 
+class SteamCloudEnabledMapTest(unittest.TestCase):
+    """0.1.29：localconfig.vdf 一次性解析（顶层 UserLocalConfigStore 要剥壳）。"""
+
+    VDF = (
+        '"UserLocalConfigStore"\n'
+        "{\n"
+        '\t"Software"\n'
+        "\t{\n"
+        '\t\t"Valve"\n'
+        "\t\t{\n"
+        '\t\t\t"Steam"\n'
+        "\t\t\t{\n"
+        '\t\t\t\t"apps"\n'
+        "\t\t\t\t{\n"
+        '\t\t\t\t\t"620"\n'
+        "\t\t\t\t\t{\n"
+        '\t\t\t\t\t\t"CloudEnabled"\t\t"1"\n'
+        "\t\t\t\t\t}\n"
+        '\t\t\t\t\t"813230"\n'
+        "\t\t\t\t\t{\n"
+        '\t\t\t\t\t\t"CloudEnabled"\t\t"0"\n'
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    )
+
+    def test_map_reads_wrapped_vdf(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "userdata" / "1741611280" / "config"
+            cfg.mkdir(parents=True)
+            (cfg / "localconfig.vdf").write_text(self.VDF, encoding="utf-8")
+            main._LOCALCONFIG_CACHE.clear()
+            cloud_map = main._steam_cloud_enabled_map(td)
+            self.assertEqual(cloud_map, {"620": True})
+            self.assertTrue(main._steam_cloud_enabled(td, "620"))
+            self.assertFalse(main._steam_cloud_enabled(td, "813230"))
+
+    def test_missing_vdf_returns_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(main._steam_cloud_enabled_map(td), {})
+            self.assertFalse(main._steam_cloud_enabled(td, "620"))
+
+
 if __name__ == "__main__":
     unittest.main()

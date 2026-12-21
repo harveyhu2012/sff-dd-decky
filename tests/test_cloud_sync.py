@@ -24,6 +24,7 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -993,6 +994,87 @@ class ConsoleLogTest(unittest.TestCase):
             cloud_sync.running_games_from_console_log(
                 "/nonexistent/console_log.txt"),
             set())
+
+
+class OverviewOnlyLocalTest(unittest.TestCase):
+    """0.1.29：build_overview 只列本机有存档的游戏；远端摘要优先 1 次 GET manifest。"""
+
+    def test_remote_only_appid_not_listed(self):
+        with tempfile.TemporaryDirectory() as td, \
+                tempfile.TemporaryDirectory() as other:
+            _seed_local(td)                                    # 本机只有 620
+            _seed_local(other, appid="813230")                 # 另一台机器的存档
+            dav = FakeDav()
+            client = _make_client(dav)
+            client.ensure_collection()
+            cloud_sync.upload_save(client, other, "1741611280", "813230")
+            # 云端确实有 813230，但本机没有 → 不进列表
+            self.assertIn("813230",
+                          cloud_sync.list_remote_appids(client, "1741611280"))
+            ov = cloud_sync.build_overview(td, client)
+            self.assertEqual([r["appid"] for r in ov["rows"]], ["620"])
+            self.assertIsNone(ov["rows"][0]["remote"])
+
+    def test_overview_reads_manifest_without_walking_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            client.ensure_collection()
+            cloud_sync.upload_save(client, td, "1741611280", "620")
+            calls = []
+            orig = dav.handle
+
+            def spy(method, url, data=None, headers=None,
+                    allowed=(200, 201, 204, 207, 404, 405)):
+                calls.append((method, urllib.parse.urlsplit(url).path))
+                return orig(method, url, data=data, headers=headers,
+                            allowed=allowed)
+
+            client._request = spy
+            ov = cloud_sync.build_overview(td, client)
+            self.assertEqual(ov["rows"][0]["state"], "in_sync")
+            walks = [c for c in calls if c[0] == "PROPFIND"
+                     and c[1].rstrip("/").endswith("620")]
+            self.assertEqual(walks, [])           # 不再逐个 appid 递归列目录
+
+
+class PerfHelpersTest(unittest.TestCase):
+    """0.1.29：sha256 缓存 / 备份列表不哈希 / 目录统计。"""
+
+    def test_sha256_file_cached_and_invalidated(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "a.sav"
+            p.write_bytes(b"hello")
+            cloud_sync._SHA_CACHE.clear()
+            first = cloud_sync._sha256_file(p)
+            with mock.patch("builtins.open",
+                            side_effect=AssertionError("不该重读磁盘")):
+                second = cloud_sync._sha256_file(p)
+            self.assertEqual(first, second)
+            p.write_bytes(b"hello-2")
+            third = cloud_sync._sha256_file(p)
+            self.assertNotEqual(first, third)
+
+    def test_list_backups_does_not_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            snap = Path(td) / "1741611280" / "620" / "20260101-000000"
+            (snap / "saves").mkdir(parents=True)
+            (snap / "save.dat").write_bytes(b"abc")
+            (snap / "saves" / "slot1.sav").write_bytes(b"x" * 10)
+            with mock.patch.object(cloud_sync, "_sha256_file",
+                                   side_effect=AssertionError("不该哈希")):
+                items = cloud_sync.list_backups(td)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["file_count"], 2)
+            self.assertEqual(items[0]["total_size"], 13)
+
+    def test_dir_stats(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a").write_bytes(b"1234")
+            (Path(td) / "sub").mkdir()
+            (Path(td) / "sub" / "b").write_bytes(b"12")
+            self.assertEqual(cloud_sync._dir_stats(td), (2, 6))
 
 
 if __name__ == "__main__":

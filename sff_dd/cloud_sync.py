@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -69,6 +70,13 @@ _MANIFEST_VERSION = 1
 _MTIME_SLACK = 2.0
 # 单个存档文件上限（超过就不算 sha256，防极端大文件拖死）
 _HASH_LIMIT = 64 * 1024 * 1024
+# 0.1.29：sha256 结果缓存（(路径, 大小, mtime_ns) → 摘要）。
+# 每次打开「存档同步」页都全量哈希一遍本地存档太慢；文件没变就复用上次结果。
+_SHA_CACHE = {}
+_SHA_CACHE_LOCK = threading.Lock()
+_SHA_CACHE_MAX = 4096
+# 并发取远端摘要的线程数（别太多：坚果云对高频请求有限速）
+_REMOTE_FETCH_WORKERS = 6
 
 
 # --------------------------------------------------------------------------
@@ -104,18 +112,35 @@ def _unescape(text):
 
 
 def _sha256_file(path):
-    """算文件 sha256（超过 _HASH_LIMIT 返回空串）。"""
+    """算文件 sha256（超过 _HASH_LIMIT 返回空串）。
+
+    0.1.29：按 ``(路径, 大小, mtime_ns)`` 做进程内缓存。存档文件没变时
+    不再重复读盘（文件一改 mtime/大小就变 → 自动重算）。
+    """
     try:
-        size = os.path.getsize(path)
+        st = os.stat(path)
     except OSError:
         return ""
-    if size > _HASH_LIMIT:
+    if int(st.st_size) > _HASH_LIMIT:
         return ""
+    key = (str(path), int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
+    with _SHA_CACHE_LOCK:
+        cached = _SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    digest = h.hexdigest()
+    with _SHA_CACHE_LOCK:
+        if len(_SHA_CACHE) >= _SHA_CACHE_MAX:
+            _SHA_CACHE.clear()
+        _SHA_CACHE[key] = digest
+    return digest
 
 
 def _parse_http_date(text):
@@ -521,6 +546,44 @@ def scan_save_files(root):
     return out
 
 
+def _list_rel_files(root):
+    """列出目录下所有文件的相对路径（**不算哈希**，只遍历目录）。
+
+    0.1.29：``resolve_local_files`` 只要 rel → 路径的映射，以前调
+    ``scan_save_files`` 会顺带把每个文件哈希一遍（`scan_local_saves` 随后
+    又哈希一次 → 每个文件读两遍盘）。
+    """
+    root = Path(str(root))
+    if not root.is_dir():
+        return []
+    out = []
+    for dirpath, _dirnames, filenames in os.walk(str(root)):
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            try:
+                rel = _safe_rel(p.relative_to(root).as_posix())
+            except ValueError:
+                continue
+            if rel:
+                out.append(rel)
+    out.sort()
+    return out
+
+
+def _dir_stats(root):
+    """统计目录下「文件数 / 总字节」（**不算哈希**，只 stat；0.1.29）。"""
+    count = 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(str(root)):
+        for fn in filenames:
+            try:
+                total += int(os.path.getsize(os.path.join(dirpath, fn)))
+            except OSError:
+                continue
+            count += 1
+    return count, total
+
+
 def _save_summary(steam_root, account, appid, remote_dir, files):
     return {
         "account": str(account),
@@ -712,8 +775,8 @@ def resolve_local_files(steam_root, account, appid):
     rdir = save_dir(steam_root, account, appid)
     out = {}
     if rdir.is_dir():
-        for item in scan_save_files(rdir):
-            out[item["rel"]] = rdir / item["rel"]
+        for rel in _list_rel_files(rdir):
+            out[rel] = rdir / rel
     for entry in read_remotecache(steam_root, account, appid):
         rel = entry["rel"]
         if rel in out:
@@ -1000,8 +1063,92 @@ def compare_save(local_files, remote_files, remote_manifest=None):
     }
 
 
+def _remote_summary_for(client, account, appid):
+    """单游戏远端摘要（轻量）：**优先只读 ``_sff_manifest.json``**（1 次 GET）。
+
+    远端没有清单（很旧的数据 / 手工放的文件）才回退递归列目录。
+    两边都没有存档时返回 None。
+    """
+    _uploaded_at, manifest = read_remote_manifest(client, account, appid)
+    files = []
+    if manifest:
+        for rel, meta in (manifest.get("files") or {}).items():
+            files.append({
+                "rel": rel,
+                "size": int(meta.get("size") or 0),
+                "mtime": float(meta.get("mtime") or 0.0),
+            })
+    if not files:
+        files = [f for f in _walk_remote_files(client, account, appid)
+                 if f.get("rel") != MANIFEST_NAME]
+        if not files:
+            return None
+    files.sort(key=lambda item: item["rel"])
+    return {
+        "account": str(account),
+        "appid": str(appid),
+        "files": files,
+        "manifest": manifest,
+        "file_count": len(files),
+        "total_size": sum(int(f.get("size") or 0) for f in files),
+        "latest_mtime": max([float(f.get("mtime") or 0) for f in files] or [0.0]),
+    }
+
+
+def _remote_summaries(client, pairs, workers=_REMOTE_FETCH_WORKERS):
+    """并发取多个 ``(account, appid)`` 的远端摘要。
+
+    返回 ``({account: {appid: summary}}, [错误文本, ...])``。
+    """
+    out = {}
+    errors = []
+    if not pairs:
+        return out, errors
+    lock = threading.Lock()
+
+    def _one(account, appid):
+        try:
+            summary = _remote_summary_for(client, account, appid)
+        except WebDavError as exc:
+            with lock:
+                errors.append(exc.message)
+            return
+        except Exception as exc:
+            with lock:
+                errors.append(str(exc))
+            return
+        if summary is not None:
+            with lock:
+                out.setdefault(str(account), {})[str(appid)] = summary
+
+    n = max(1, min(int(workers or 1), len(pairs)))
+    if n == 1:
+        for account, appid in pairs:
+            _one(account, appid)
+        return out, errors
+
+    def _worker(chunk):
+        for account, appid in chunk:
+            _one(account, appid)
+
+    threads = []
+    for i in range(n):
+        t = threading.Thread(target=_worker, args=(pairs[i::n],), daemon=True)
+        threads.append(t)
+        t.start()
+    for t in threads:
+        t.join()
+    return out, errors
+
+
 def build_overview(steam_root, client=None, accounts=None):
-    """UI 总览：合并本地/远端，给出每份存档的状态。
+    """UI 总览：**只列本机有存档的游戏**，并给出各自状态。
+
+    0.1.29：
+      * 不再遍历「远端独有」的 appid —— 本机没装/没存档的游戏不进列表
+        （以前对每个远端 appid 递归 PROPFIND，几十个游戏能卡好几秒）；
+      * 远端摘要只在「本机有存档」的 appid 上取，且优先 1 次 GET manifest；
+      * 多个 appid 并发取（线程数 ≤ 6）。
 
     返回 ``{"rows": [...], "local_accounts": [...], "remote_accounts": [...],
     "remote_error": ""}``。
@@ -1009,14 +1156,30 @@ def build_overview(steam_root, client=None, accounts=None):
     local = scan_local_saves(steam_root, accounts=accounts) or {}
     remote = {}
     remote_error = ""
+    remote_accounts = []
     if client is not None:
         try:
-            remote = list_remote_saves(client, accounts=accounts) or {}
+            remote_accounts = list_remote_accounts(client)
         except WebDavError as exc:
             remote_error = exc.message
+            remote_accounts = []
+        except Exception as exc:
+            remote_error = str(exc)
+            remote_accounts = []
+        remote_set = set(str(a) for a in remote_accounts)
+        pairs = []
+        for acc in sorted(local):
+            if str(acc) not in remote_set:
+                continue          # 远端没有这个账号 → 全是 local_only，不用发请求
+            for appid in sorted(local.get(acc) or {}):
+                pairs.append((acc, appid))
+        if pairs:
+            remote, errors = _remote_summaries(client, pairs)
+            if errors and not remote_error:
+                remote_error = errors[0]
     rows = []
-    for acc in sorted(set(local) | set(remote)):
-        for appid in sorted(set(local.get(acc, {})) | set(remote.get(acc, {}))):
+    for acc in sorted(local):
+        for appid in sorted(local.get(acc) or {}):
             ls = local.get(acc, {}).get(appid)
             rs = remote.get(acc, {}).get(appid)
             cmp_result = compare_save(
@@ -1035,7 +1198,7 @@ def build_overview(steam_root, client=None, accounts=None):
     return {
         "rows": rows,
         "local_accounts": sorted(local),
-        "remote_accounts": sorted(remote),
+        "remote_accounts": sorted(remote_accounts),
         "remote_error": remote_error,
     }
 
@@ -1354,7 +1517,10 @@ def download_save(client, steam_root, account, appid, backup_root=None,
 # --------------------------------------------------------------------------
 
 def list_backups(backup_root, account=None, appid=None):
-    """列备份：``[{account, appid, name, path, file_count, total_size, mtime}]``（新的在前）。"""
+    """列备份：``[{account, appid, name, path, file_count, total_size, mtime}]``（新的在前）。
+
+    0.1.29：只统计文件数与字节数（``_dir_stats``），**不再给每个备份哈希**。
+    """
     root = Path(str(backup_root or ""))
     if not root.is_dir():
         return []
@@ -1372,7 +1538,7 @@ def list_backups(backup_root, account=None, appid=None):
             for snap in game_dir.iterdir():
                 if not snap.is_dir():
                     continue
-                files = scan_save_files(snap)
+                file_count, total_size = _dir_stats(snap)
                 try:
                     mtime = snap.stat().st_mtime
                 except OSError:
@@ -1382,8 +1548,8 @@ def list_backups(backup_root, account=None, appid=None):
                     "appid": game_dir.name,
                     "name": snap.name,
                     "path": str(snap),
-                    "file_count": len(files),
-                    "total_size": sum(int(f.get("size") or 0) for f in files),
+                    "file_count": file_count,
+                    "total_size": total_size,
                     "mtime": float(mtime),
                 })
     out.sort(key=lambda item: item["mtime"], reverse=True)

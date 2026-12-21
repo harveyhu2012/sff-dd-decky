@@ -309,7 +309,7 @@ export function CloudSyncPage() {
         </Muted>
       </Column>
 
-      <SectionTitle>存档列表（{rows.length}）</SectionTitle>
+      <SectionTitle>本机存档（{rows.length}）</SectionTitle>
       {!data ? (
         <EmptyState title={loading ? "正在读取…" : "尚未读取"} />
       ) : !data.configured ? (
@@ -319,8 +319,8 @@ export function CloudSyncPage() {
         />
       ) : rows.length === 0 ? (
         <EmptyState
-          title="没有发现存档"
-          body="先运行一次游戏，让 Steam 生成 userdata/<账号>/<AppID>/remote 目录后再刷新。"
+          title="本机没有发现存档"
+          body="这里只列「本机有存档」的游戏：先运行一次游戏（Steam 会在 userdata/<账号>/<AppID>/remote 或 Proton 前缀里生成存档）后再刷新。"
         />
       ) : (
         <Column style={{ gap: 8 }}>
@@ -424,6 +424,8 @@ export function CloudSyncPage() {
 
       <SectionTitle>说明</SectionTitle>
       <Muted>
+        列表只显示「本机有存档」的游戏（不再遍历远端独有的 AppID），所以打开更快；
+        远端有、本机没存档的游戏仍会被自动同步（游戏装好跑过一次后就会出现）。
         这是「方案 A」：纯文件搬运，不需要动 Steam 进程，Steam 开着也能用。
         上传只传内容有变化的文件（按 sha256 跳过）；拉取是两阶段提交 ——
         先把要更新的文件全下载到 .sff_staging 并校验，全部通过才一次性替换，
