@@ -58,6 +58,7 @@ __all__ = [
     "running_game_appids", "running_games_from_console_log",
     "steam_owned_state", "read_remote_manifest",
     "list_local_save_dirs", "read_remotecache", "resolve_local_files",
+    "is_game_appid",
     "make_client",
 ]
 
@@ -459,6 +460,25 @@ def save_dir(steam_root, account, appid):
     return Path(str(steam_root)) / "userdata" / str(account) / str(appid) / "remote"
 
 
+# Steam 自身的非游戏 appid（客户端配置，不是游戏存档）
+# * 7 = Steam Client（userdata/<acct>/7/remote/sharedconfig.vdf：客户端共享配置）
+# * 241100 = Steam Input / 控制器配置（remote 里是 <acct>/config/<appid>/*.vdf）
+_NON_GAME_APPIDS = frozenset({"7", "241100"})
+
+
+def is_game_appid(appid):
+    """是否游戏 appid（过滤 Steam 客户端 / 控制器配置这类非存档条目）。
+
+    appid < 10 是 Valve 内部编号（7 = Steam Client），外加 ``_NON_GAME_APPIDS``。
+    """
+    text = str(appid or "").strip()
+    if not text.isdigit():
+        return False
+    if int(text) < 10:
+        return False
+    return text not in _NON_GAME_APPIDS
+
+
 def account_ids(steam_root):
     """列出 ``userdata`` 下的账号目录（纯数字目录名，已排序）。"""
     base = Path(str(steam_root)) / "userdata"
@@ -727,7 +747,7 @@ def list_local_save_dirs(steam_root):
             continue
         games = []
         for c in children:
-            if not c.is_dir() or not c.name.isdigit():
+            if not c.is_dir() or not is_game_appid(c.name):
                 continue
             if (c / "remote").is_dir():
                 games.append(c.name)
@@ -759,7 +779,7 @@ def scan_local_saves(steam_root, accounts=None, appids=None, include_empty=False
         except OSError:
             continue
         for child in children:
-            if not child.is_dir() or not child.name.isdigit():
+            if not child.is_dir() or not is_game_appid(child.name):
                 continue
             if appid_filter and child.name not in appid_filter:
                 continue
@@ -803,7 +823,7 @@ def list_remote_appids(client, account):
     """
     entries = client.list_dir(str(account)) or []
     return sorted(e["name"] for e in entries
-                  if e.get("is_dir") and str(e.get("name") or "").isdigit())
+                  if e.get("is_dir") and is_game_appid(e.get("name")))
 
 
 def _walk_remote_files(client, *segments):
@@ -872,7 +892,7 @@ def list_remote_saves(client, accounts=None, appids=None):
             continue
         games = {}
         for item in entries:
-            if not item.get("is_dir") or not item["name"].isdigit():
+            if not item.get("is_dir") or not is_game_appid(item["name"]):
                 continue
             appid = item["name"]
             if appid_filter and appid not in appid_filter:
@@ -1570,6 +1590,11 @@ def steam_owned_state(pinned_depots, app_depots, cloud_enabled=False):
     pinned = set(str(d) for d in (pinned_depots or ()))
     if depot_ids & pinned:
         return False
+    if not depot_ids:
+        # 0.1.28：本机没装这个游戏（拿不到 ACF/depots）→ 无从判定，
+        # 只按 localconfig.vdf 的云开关；否则「云上有、本机没装」的游戏
+        # 会被误标成 Steam 真拥有（UI 置灰 + 自动拉取被跳过）
+        return bool(cloud_enabled)
     if cloud_enabled:
         return True
     return True

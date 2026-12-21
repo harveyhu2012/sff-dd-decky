@@ -685,6 +685,35 @@ class AutoSyncHelpersTest(unittest.TestCase):
         # 无锁 + 云开关 1 → 真拥有
         self.assertTrue(cloud_sync.steam_owned_state(
             set(), {"999": "1"}, cloud_enabled=True))
+        # 0.1.28：本机没装该游戏（拿不到 ACF/depots）→ 不能判成真拥有
+        self.assertFalse(cloud_sync.steam_owned_state(set(), {}))
+        self.assertTrue(cloud_sync.steam_owned_state(
+            set(), {}, cloud_enabled=True))
+
+    def test_is_game_appid(self):
+        # 7 = Steam Client；241100 = Steam Input 控制器配置；<10 全是 Valve 内部
+        self.assertFalse(cloud_sync.is_game_appid("7"))
+        self.assertFalse(cloud_sync.is_game_appid("241100"))
+        self.assertFalse(cloud_sync.is_game_appid("3"))
+        self.assertFalse(cloud_sync.is_game_appid("abc"))
+        self.assertFalse(cloud_sync.is_game_appid(""))
+        self.assertTrue(cloud_sync.is_game_appid("10"))
+        self.assertTrue(cloud_sync.is_game_appid("620"))
+        self.assertTrue(cloud_sync.is_game_appid("813230"))
+
+    def test_scan_and_overview_skip_non_game_appids(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)                       # 620
+            d7 = Path(td) / "userdata" / "1741611280" / "7" / "remote"
+            d7.mkdir(parents=True)
+            (d7 / "sharedconfig.vdf").write_bytes(b"x")
+            saves = cloud_sync.scan_local_saves(td)
+            self.assertNotIn("7", saves["1741611280"])
+            self.assertIn("620", saves["1741611280"])
+            self.assertNotIn("7",
+                             cloud_sync.list_local_save_dirs(td)["1741611280"])
+            ov = cloud_sync.build_overview(td, None)
+            self.assertEqual([r["appid"] for r in ov["rows"]], ["620"])
 
     def test_list_local_save_dirs(self):
         with tempfile.TemporaryDirectory() as td:
