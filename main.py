@@ -1591,31 +1591,42 @@ def _cloud_auto_upload_after_exit(steam_root, client, account, appid):
 
 
 def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
-    """定时扫描（轻量）：先只读远端 manifest 的 uploaded_at，只有比上次拉取新
-    才去扫本地并比较；比较结果是 remote_newer / remote_only 才入队拉取。
+    """定时扫描（轻量）：**只处理本机有的游戏**（本地有存档 ∪ 本机已安装）。
+
+    0.1.30：
+      * 候选 =（本地有存档 ∪ 本机已安装）∩ 远端有存档 —— 只碰「本机有的游戏」；
+        以前把「远端所有 AppID」当候选，玩过的游戏一多，另一台机器就会把
+        几百个没装过的游戏的存档全拉回本机；
+      * 本机已安装的游戏**每轮都比较**：本地没有存档目录（换机后首次）的由后面的
+        remote_only 判定拉回来；已同步过的（uploaded_at ≤ last.download）直接跳过；
+      * 远端 appid 列表（1 次 PROPFIND / 账号）只用来过滤，省掉对远端没存档的 appid 的 GET。
 
     常规轮询**不哈希本地存档**（省 IO / 省电）：只有「远端确实更新了」的
     appid 才会 `scan_local_saves` 算 sha256。
     """
     dirs = cloud_sync.list_local_save_dirs(steam_root) or {}
-    # 0.1.25：候选 = 本地有存档的 appid ∪ 远端有存档的 appid
-    #（否则「另一台刚装好、本地还没 userdata/<acct>/<appid>」的游戏永远扫不到 → 不会自动拉）
-    candidates = {}
-    for account, items in dirs.items():
-        candidates[account] = set(items)
+    accounts = cloud_sync.account_ids(steam_root) or []
+    if not accounts:
+        return
     try:
-        remote_accounts = cloud_sync.list_remote_accounts(client)
-    except Exception as exc:
-        decky.logger.info("[云同步] 列远端账号失败：%s", exc)
-        remote_accounts = []
-    for account in sorted(set(candidates) | set(remote_accounts)):
+        installed = cloud_sync.installed_appids(steam_root) or set()
+    except Exception:
+        installed = set()
+    if not installed and not dirs:
+        return
+    candidates = {}
+    for account in accounts:
         try:
-            remote_appids = cloud_sync.list_remote_appids(client, account)
+            remote_items = set(cloud_sync.list_remote_appids(client, account) or [])
         except Exception as exc:
             decky.logger.info("[云同步] 列远端 appid 失败 %s: %s", account, exc)
-            remote_appids = []
-        if remote_appids:
-            candidates.setdefault(account, set()).update(remote_appids)
+            continue
+        if not remote_items:
+            continue                    # 远端这个账号没有存档 → 没得拉
+        picked = set(appid for appid in (set(dirs.get(account) or []) | installed)
+                     if appid in remote_items)
+        if picked:
+            candidates[account] = picked
     if not candidates:
         return
     appids = sorted({a for items in candidates.values() for a in items})

@@ -1039,6 +1039,37 @@ class OverviewOnlyLocalTest(unittest.TestCase):
             self.assertEqual(walks, [])           # 不再逐个 appid 递归列目录
 
 
+class InstalledAppidsTest(unittest.TestCase):
+    """0.1.30：installed_appids 只收游戏（过滤 Steam 系统工具 / 非游戏 appid）。"""
+
+    def test_filters_tools_and_non_games(self):
+        with tempfile.TemporaryDirectory() as td:
+            sa = Path(td) / "steamapps"
+            sa.mkdir(parents=True)
+            (sa / "appmanifest_620.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"620"\n'
+                '\t"name"\t\t"Portal 2"\n}\n', encoding="utf-8")
+            (sa / "appmanifest_813230.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"813230"\n'
+                '\t"name"\t\t"Animal Well"\n}\n', encoding="utf-8")
+            (sa / "appmanifest_1070560.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"1070560"\n'
+                '\t"name"\t\t"Steam Linux Runtime 1.0 (scout)"\n}\n',
+                encoding="utf-8")
+            (sa / "appmanifest_7.acf").write_text(
+                '"AppState"\n{\n\t"name"\t\t"Steam Client"\n}\n',
+                encoding="utf-8")
+            (sa / "appmanifest_abc.acf").write_text(
+                '"AppState"\n{\n\t"name"\t\t"bad"\n}\n', encoding="utf-8")
+            self.assertEqual(cloud_sync.installed_appids(td), {"620", "813230"})
+            self.assertIn("1070560",
+                          cloud_sync.installed_appids(td, include_tools=True))
+
+    def test_missing_steamapps_returns_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(cloud_sync.installed_appids(td), set())
+
+
 class PerfHelpersTest(unittest.TestCase):
     """0.1.29：sha256 缓存 / 备份列表不哈希 / 目录统计。"""
 

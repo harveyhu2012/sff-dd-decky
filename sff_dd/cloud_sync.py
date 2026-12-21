@@ -58,7 +58,8 @@ __all__ = [
     "cloudredirect_status", "steam_running",
     "running_game_appids", "running_games_from_console_log",
     "steam_owned_state", "read_remote_manifest",
-    "list_local_save_dirs", "read_remotecache", "resolve_local_files",
+    "list_local_save_dirs", "installed_appids", "read_remotecache",
+    "resolve_local_files",
     "is_game_appid",
     "make_client",
 ]
@@ -823,6 +824,60 @@ def list_local_save_dirs(steam_root):
                 games.append(c.name)
         if games:
             out[acc] = games
+    return out
+
+
+_ACF_NAME_RE = re.compile(r'"name"\s+"([^"]*)"', re.I)
+
+
+def installed_appids(steam_root, include_tools=False):
+    """本机已安装的 AppID 集合（各库 ``steamapps/appmanifest_*.acf``）。
+
+    0.1.30：自动同步只用「本机有的游戏」做候选（本地有存档 ∪ 本机已安装），
+    不再把云端所有 AppID 都当候选 —— 否则玩过的游戏一多，另一台机器会把
+    几百个游戏的存档全拉回本机。
+
+    默认过滤 Steam 系统工具（Steam Linux Runtime / Proton / Steamworks 等，
+    它们在 ``steamapps`` 里同样有 ACF，但不是游戏）。
+    """
+    out = set()
+    try:
+        from . import libraries as _libraries
+        libs = _libraries.list_libraries(steam_root)
+    except Exception:
+        return out
+    is_tool = None
+    try:
+        from . import library as _library
+        is_tool = getattr(_library, "_is_tool", None)
+    except Exception:
+        is_tool = None
+    for lib in libs or []:
+        steamapps = Path(str(getattr(lib, "path", lib))) / "steamapps"
+        try:
+            acfs = sorted(steamapps.glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for acf in acfs:
+            stem = acf.stem
+            if not stem.startswith("appmanifest_"):
+                continue
+            appid = stem[len("appmanifest_"):]
+            if not appid.isdigit() or not is_game_appid(appid):
+                continue
+            if not include_tools and callable(is_tool):
+                try:
+                    text = acf.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                m = _ACF_NAME_RE.search(text)
+                name = m.group(1) if m else ""
+                try:
+                    if is_tool(name):
+                        continue
+                except Exception:
+                    pass
+            out.add(appid)
     return out
 
 
