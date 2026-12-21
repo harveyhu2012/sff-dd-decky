@@ -1,0 +1,970 @@
+# -*- coding: utf-8 -*-
+"""方案 A（存档手动云同步）离线单测。
+
+覆盖 ``sff_dd.cloud_sync``：
+  * WebDAV 客户端：URL 拼接/编码、PROPFIND 解析（跳过自身）、test_connection 建目录；
+  * 本地扫描：``userdata/<account>/<appid>/remote`` 的文件/sha256；
+  * 比较矩阵：local_only / remote_only / in_sync / local_newer / remote_newer / conflict；
+  * 上传 → 清本地 → 下载 往返；未变化文件跳过；拉取前备份 + 恢复备份；
+  * prune_remote / prune_local；CloudRedirect 互斥检测。
+
+用内存版 FakeDav 顶替 ``WebDavClient._request``（不起 HTTP 服务）。
+
+运行：
+    cd sff-dd-decky
+    python -m unittest discover -s tests -v
+"""
+
+import http.server
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from sff_dd import cloud_sync  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+# 内存版 WebDAV（只实现 cloud_sync 用到的 5 个方法）
+# --------------------------------------------------------------------------
+
+class FakeDav(object):
+    def __init__(self, base_path="/dav"):
+        self.base_path = base_path
+        self.files = {}          # path -> bytes
+        self.dirs = {base_path}
+
+    @staticmethod
+    def _path(url):
+        return urllib.parse.urlsplit(url).path.rstrip("/") or "/"
+
+    def _children(self, path):
+        out = []
+        prefix = path.rstrip("/") + "/"
+        for d in sorted(self.dirs):
+            if d == path or not d.startswith(prefix):
+                continue
+            if "/" in d[len(prefix):]:
+                continue
+            out.append((d, True, 0))
+        for f, body in sorted(self.files.items()):
+            if not f.startswith(prefix):
+                continue
+            if "/" in f[len(prefix):]:
+                continue
+            out.append((f, False, len(body)))
+        return out
+
+    @staticmethod
+    def _entry(href, is_dir, size):
+        # FakeDav 内部路径本来就是 percent-encoded（_url 已经 quote 过），
+        # 这里不能再 quote（否则 "a b" → "a%20b" → "a%2520b"）
+        q = href
+        if is_dir:
+            return (
+                "<d:response><d:href>{}/</d:href><d:propstat><d:prop>"
+                "<d:resourcetype><d:collection/></d:resourcetype>"
+                "</d:prop><d:status>HTTP/1.1 200 OK</d:status>"
+                "</d:propstat></d:response>").format(q)
+        return (
+            "<d:response><d:href>{}</d:href><d:propstat><d:prop>"
+            "<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>"
+            "<d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</d:getlastmodified>"
+            "</d:prop><d:status>HTTP/1.1 200 OK</d:status>"
+            "</d:propstat></d:response>").format(q, size)
+
+    def _propfind_xml(self, path):
+        parts = ['<?xml version="1.0" encoding="utf-8"?>',
+                 '<d:multistatus xmlns:d="DAV:">']
+        parts.append(self._entry(path, True, 0))
+        for href, is_dir, size in self._children(path):
+            parts.append(self._entry(href, is_dir, size))
+        parts.append("</d:multistatus>")
+        return "".join(parts).encode("utf-8")
+
+    def handle(self, method, url, data=None, headers=None,
+               allowed=(200, 201, 204, 207, 404, 405)):
+        path = self._path(url)
+        parent = path.rsplit("/", 1)[0] or "/"
+        if method == "MKCOL":
+            if path in self.dirs:
+                return 405, {}, b""
+            if parent not in self.dirs:
+                return 409, {}, b""
+            self.dirs.add(path)
+            return 201, {}, b""
+        if method == "PROPFIND":
+            if path not in self.dirs:
+                return 404, {}, b""
+            return 207, {}, self._propfind_xml(path)
+        if method == "PUT":
+            if parent not in self.dirs:
+                return 409, {}, b""
+            self.files[path] = data or b""
+            return 201, {}, b""
+        if method == "GET":
+            if path in self.files:
+                return 200, {}, self.files[path]
+            return 404, {}, b""
+        if method == "DELETE":
+            if path in self.files:
+                del self.files[path]
+                return 204, {}, b""
+            if path in self.dirs:
+                self.dirs.discard(path)
+                for d in [d for d in self.dirs if d.startswith(path + "/")]:
+                    self.dirs.discard(d)
+                for f in [f for f in self.files if f.startswith(path + "/")]:
+                    del self.files[f]
+                return 204, {}, b""
+            return 404, {}, b""
+        return 405, {}, b""
+
+
+def _make_client(dav):
+    client = cloud_sync.WebDavClient(
+        base_url="http://dav.example/dav/",
+        username="u",
+        password="p",
+        key_prefix="sff-deck",
+    )
+    client._request = dav.handle      # 绕开真实 HTTP
+    return client
+
+
+def _seed_local(steam_root, account="1741611280", appid="620"):
+    """造一份本地存档：remote/save.dat + remote/saves/slot1.sav。"""
+    rdir = Path(steam_root) / "userdata" / account / appid / "remote"
+    (rdir / "saves").mkdir(parents=True, exist_ok=True)
+    (rdir / "save.dat").write_bytes(b"hello-save")
+    (rdir / "saves" / "slot1.sav").write_bytes(b"x" * 100)
+    return rdir
+
+
+# --------------------------------------------------------------------------
+# WebDAV 客户端
+# --------------------------------------------------------------------------
+
+class WebDavClientTest(unittest.TestCase):
+    def test_url_build_and_quote(self):
+        client = cloud_sync.WebDavClient("https://dav.jianguoyun.com/dav",
+                                         key_prefix="sff-deck")
+        url = client._url(["1741611280", "620", "存档 1.sav"])
+        self.assertTrue(url.startswith("https://dav.jianguoyun.com/dav/sff-deck/"))
+        self.assertIn("1741611280/620/", url)
+        self.assertNotIn(" ", url)
+        self.assertIn("%E5%AD%98%E6%A1%A3%201.sav", url)
+
+    def test_reject_empty_or_bad_url(self):
+        with self.assertRaises(cloud_sync.WebDavError):
+            cloud_sync.WebDavClient("")
+        with self.assertRaises(cloud_sync.WebDavError):
+            cloud_sync.WebDavClient("ftp://x")
+        with self.assertRaises(cloud_sync.WebDavError):
+            cloud_sync.WebDavClient("http://x", allow_insecure_http=False)
+
+    def test_list_dir_skips_self_and_reads_children(self):
+        dav = FakeDav()
+        dav.dirs.add("/dav/sff-deck")
+        dav.files["/dav/sff-deck/a.txt"] = b"12345"
+        dav.dirs.add("/dav/sff-deck/sub")
+        client = _make_client(dav)
+        entries = client.list_dir()
+        names = sorted(e["name"] for e in entries)
+        self.assertEqual(names, ["a.txt", "sub"])
+        a = [e for e in entries if e["name"] == "a.txt"][0]
+        self.assertFalse(a["is_dir"])
+        self.assertEqual(a["size"], 5)
+        self.assertGreater(a["mtime"], 0)
+        sub = [e for e in entries if e["name"] == "sub"][0]
+        self.assertTrue(sub["is_dir"])
+
+    def test_list_dir_missing_returns_none(self):
+        dav = FakeDav()
+        client = _make_client(dav)
+        self.assertIsNone(client.list_dir("nope"))
+
+    def test_test_connection_creates_prefix(self):
+        dav = FakeDav()
+        client = _make_client(dav)
+        info = client.test_connection()
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["prefix_created"])
+        self.assertIn("/dav/sff-deck", dav.dirs)
+        # 第二次就不该再创建
+        info2 = client.test_connection()
+        self.assertFalse(info2["prefix_created"])
+
+
+# --------------------------------------------------------------------------
+# 本地扫描 & 比较
+# --------------------------------------------------------------------------
+
+class ScanCompareTest(unittest.TestCase):
+    def test_scan_local_saves(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            saves = cloud_sync.scan_local_saves(td)
+            self.assertIn("1741611280", saves)
+            game = saves["1741611280"]["620"]
+            self.assertEqual(game["file_count"], 2)
+            self.assertEqual(game["total_size"], len(b"hello-save") + 100)
+            rels = sorted(f["rel"] for f in game["files"])
+            self.assertEqual(rels, ["save.dat", "saves/slot1.sav"])
+            for f in game["files"]:
+                self.assertEqual(len(f["sha256"]), 64)
+
+    def test_scan_ignores_account_without_remote(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "userdata" / "123" / "620").mkdir(parents=True)
+            self.assertEqual(cloud_sync.scan_local_saves(td), {})
+
+    def test_compare_local_only(self):
+        local = [{"rel": "a.sav", "size": 3, "sha256": "aa", "mtime": 10}]
+        res = cloud_sync.compare_save(local, [], None)
+        self.assertEqual(res["state"], "local_only")
+        self.assertEqual(res["local_only"], ["a.sav"])
+
+    def test_compare_remote_only(self):
+        remote = [{"rel": "a.sav", "size": 3, "mtime": 10}]
+        res = cloud_sync.compare_save([], remote, None)
+        self.assertEqual(res["state"], "remote_only")
+        self.assertEqual(res["remote_only"], ["a.sav"])
+
+    def test_compare_in_sync_by_sha(self):
+        local = [{"rel": "a.sav", "size": 3, "sha256": "aa", "mtime": 10}]
+        remote = [{"rel": "a.sav", "size": 3, "mtime": 10}]
+        manifest = {"files": {"a.sav": {"size": 3, "sha256": "aa", "mtime": 10}}}
+        res = cloud_sync.compare_save(local, remote, manifest)
+        self.assertEqual(res["state"], "in_sync")
+        self.assertEqual(res["same"], ["a.sav"])
+
+    def test_compare_local_newer(self):
+        local = [{"rel": "a.sav", "size": 4, "sha256": "bb", "mtime": 100}]
+        remote = [{"rel": "a.sav", "size": 3, "mtime": 10}]
+        manifest = {"files": {"a.sav": {"size": 3, "sha256": "aa", "mtime": 10}}}
+        res = cloud_sync.compare_save(local, remote, manifest)
+        self.assertEqual(res["state"], "local_newer")
+        self.assertEqual(res["changed_local"], ["a.sav"])
+
+    def test_compare_remote_newer(self):
+        local = [{"rel": "a.sav", "size": 3, "sha256": "aa", "mtime": 10}]
+        remote = [{"rel": "a.sav", "size": 4, "mtime": 100}]
+        manifest = {"files": {"a.sav": {"size": 4, "sha256": "bb", "mtime": 100}}}
+        res = cloud_sync.compare_save(local, remote, manifest)
+        self.assertEqual(res["state"], "remote_newer")
+        self.assertEqual(res["changed_remote"], ["a.sav"])
+
+    def test_compare_conflict(self):
+        local = [{"rel": "a.sav", "size": 4, "sha256": "bb", "mtime": 100}]
+        remote = [{"rel": "a.sav", "size": 3, "mtime": 10}]
+        manifest = {"files": {"a.sav": {"size": 3, "sha256": "aa", "mtime": 10}}}
+        local2 = local + [{"rel": "b.sav", "size": 1, "sha256": "cc", "mtime": 100}]
+        remote2 = remote + [{"rel": "c.sav", "size": 1, "mtime": 10}]
+        res = cloud_sync.compare_save(local2, remote2, manifest)
+        self.assertEqual(res["state"], "conflict")
+
+    def test_compare_same_size_different_mtime_without_manifest(self):
+        local = [{"rel": "a.sav", "size": 3, "sha256": "", "mtime": 100}]
+        remote = [{"rel": "a.sav", "size": 3, "mtime": 10}]
+        res = cloud_sync.compare_save(local, remote, None)
+        self.assertEqual(res["state"], "conflict")
+
+    def test_compare_empty(self):
+        self.assertEqual(cloud_sync.compare_save([], [], None)["state"], "empty")
+
+
+# --------------------------------------------------------------------------
+# 上传 / 下载 往返
+# --------------------------------------------------------------------------
+
+class RoundTripTest(unittest.TestCase):
+    def test_upload_then_download(self):
+        with tempfile.TemporaryDirectory() as td, \
+                tempfile.TemporaryDirectory() as bk:
+            rdir = _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            events = []
+
+            res = cloud_sync.upload_save(client, td, "1741611280", "620",
+                                         progress=events.append)
+            self.assertEqual(res["uploaded"], 2)
+            self.assertEqual(res["skipped"], 0)
+            self.assertEqual(res["bytes"], len(b"hello-save") + 100)
+            # 远端布局：<prefix>/<account>/<appid>/<rel> + 清单
+            base = "/dav/sff-deck/1741611280/620"
+            self.assertIn(base + "/save.dat", dav.files)
+            self.assertIn(base + "/saves/slot1.sav", dav.files)
+            self.assertIn(base + "/" + cloud_sync.MANIFEST_NAME, dav.files)
+            self.assertGreaterEqual(len(events), 2)
+            self.assertEqual(events[0]["phase"], "upload")
+
+            # 清掉本地，模拟「另一台设备」
+            rdir2 = Path(td) / "userdata" / "1741611280" / "620" / "remote"
+            for p in sorted(rdir2.rglob("*"), reverse=True):
+                if p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    p.rmdir()
+            rdir2.rmdir()
+
+            res2 = cloud_sync.download_save(client, td, "1741611280", "620",
+                                            backup_root=bk)
+            self.assertEqual(res2["downloaded"], 2)
+            self.assertEqual(res2["skipped"], 0)
+            self.assertEqual((rdir2 / "save.dat").read_bytes(), b"hello-save")
+            self.assertEqual((rdir2 / "saves" / "slot1.sav").read_bytes(), b"x" * 100)
+
+            # 再上传一次：内容没变 → 全部跳过
+            res3 = cloud_sync.upload_save(client, td, "1741611280", "620")
+            self.assertEqual(res3["uploaded"], 0)
+            self.assertEqual(res3["skipped"], 2)
+
+    def test_upload_rejects_missing_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = _make_client(FakeDav())
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.upload_save(client, td, "1741611280", "620")
+
+    def test_download_rejects_missing_remote(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = _make_client(FakeDav())
+            client.ensure_collection()
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.download_save(client, td, "1741611280", "620")
+
+    def test_download_backs_up_local_and_restore(self):
+        with tempfile.TemporaryDirectory() as td, \
+                tempfile.TemporaryDirectory() as bk:
+            rdir = _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            cloud_sync.upload_save(client, td, "1741611280", "620")
+
+            # 本地改成「另一版」→ 拉取应覆盖并备份旧内容
+            (rdir / "save.dat").write_bytes(b"local-modified")
+            res = cloud_sync.download_save(client, td, "1741611280", "620",
+                                           backup_root=bk)
+            self.assertEqual(res["downloaded"], 1)   # 只有 save.dat 被覆盖
+            self.assertEqual(res["skipped"], 1)      # slot1.sav sha 相同跳过
+            self.assertTrue(res["backup"])
+            self.assertEqual((rdir / "save.dat").read_bytes(), b"hello-save")
+
+            snaps = cloud_sync.list_backups(bk, "1741611280", "620")
+            self.assertEqual(len(snaps), 1)
+            snap = snaps[0]
+            self.assertEqual(snap["file_count"], 2)
+
+            # 再把备份恢复回来 → save.dat 应回到 local-modified
+            cloud_sync.restore_backup(bk, td, "1741611280", "620", snap["name"])
+            self.assertEqual((rdir / "save.dat").read_bytes(), b"local-modified")
+
+    def test_prune_remote_and_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            rdir = _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            cloud_sync.upload_save(client, td, "1741611280", "620")
+            (rdir / "saves" / "slot1.sav").unlink()
+            res = cloud_sync.upload_save(client, td, "1741611280", "620",
+                                         prune_remote=True)
+            self.assertEqual(res["removed"], 1)
+            self.assertNotIn("/dav/sff-deck/1741611280/620/saves/slot1.sav",
+                             dav.files)
+
+            # 本地多一个远端没有的文件 → prune_local 删掉它
+            (rdir / "stray.tmp").write_bytes(b"zz")
+            res2 = cloud_sync.download_save(client, td, "1741611280", "620",
+                                            prune_local=True)
+            self.assertEqual(res2["removed"], 1)
+            self.assertFalse((rdir / "stray.tmp").exists())
+
+    def test_dry_run_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            res = cloud_sync.upload_save(client, td, "1741611280", "620",
+                                         dry_run=True)
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["uploaded"], 2)
+            self.assertEqual(dav.files, {})
+
+    def test_cancel_aborts_upload(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            client = _make_client(FakeDav())
+
+            class _Ev(object):
+                def is_set(self):
+                    return True
+
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.upload_save(client, td, "1741611280", "620",
+                                       cancel=_Ev())
+
+    def test_build_overview(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            client.ensure_collection()
+            ov = cloud_sync.build_overview(td, client)
+            self.assertEqual(len(ov["rows"]), 1)
+            row = ov["rows"][0]
+            self.assertEqual(row["appid"], "620")
+            self.assertEqual(row["state"], "local_only")
+            self.assertIsNone(row["remote"])
+            self.assertEqual(ov["local_accounts"], ["1741611280"])
+
+            cloud_sync.upload_save(client, td, "1741611280", "620")
+            ov2 = cloud_sync.build_overview(td, client)
+            self.assertEqual(ov2["rows"][0]["state"], "in_sync")
+
+
+# --------------------------------------------------------------------------
+# 方案 B 互斥检测
+# --------------------------------------------------------------------------
+
+class CloudRedirectStatusTest(unittest.TestCase):
+    def test_disabled_when_nothing(self):
+        st = cloud_sync.cloudredirect_status(home="/nonexistent-home", env={})
+        self.assertFalse(st["enabled"])
+        self.assertEqual(st["reasons"], [])
+
+    def test_enabled_when_provider_configured(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / ".config" / "CloudRedirect"
+            cfg.mkdir(parents=True)
+            (cfg / "config.json").write_text(
+                '{"provider": "webdav"}', encoding="utf-8")
+            st = cloud_sync.cloudredirect_status(home=td, env={})
+            self.assertTrue(st["enabled"])
+            self.assertEqual(st["provider"], "webdav")
+
+    def test_local_provider_not_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / ".config" / "CloudRedirect"
+            cfg.mkdir(parents=True)
+            (cfg / "config.json").write_text('{"provider": "local"}',
+                                             encoding="utf-8")
+            st = cloud_sync.cloudredirect_status(home=td, env={})
+            self.assertFalse(st["enabled"])
+            self.assertTrue(st["reasons"])
+
+    def test_enabled_when_ld_preload(self):
+        st = cloud_sync.cloudredirect_status(
+            home="/nonexistent-home",
+            env={"LD_PRELOAD": "/path/cloud_redirect.so"})
+        self.assertTrue(st["enabled"])
+
+    def test_xdg_config_home_respected(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "CloudRedirect"
+            cfg.mkdir(parents=True)
+            (cfg / "config.json").write_text('{"provider": "s3"}', encoding="utf-8")
+            st = cloud_sync.cloudredirect_status(
+                home="/nonexistent-home", env={"XDG_CONFIG_HOME": td})
+            self.assertTrue(st["enabled"])
+
+
+# --------------------------------------------------------------------------
+# 真 HTTP 端到端（把 FakeDav 挂到 127.0.0.1 随机端口）
+# --------------------------------------------------------------------------
+
+def _make_dav_handler(dav, seen_auth):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):     # 静音测试输出
+            return
+
+        def _dispatch(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            seen_auth.append(self.headers.get("Authorization") or "")
+            status, _headers, payload = dav.handle(
+                method, "http://x" + self.path, data=body)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(payload or b"")))
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+
+        def do_PROPFIND(self):
+            self._dispatch("PROPFIND")
+
+        def do_MKCOL(self):
+            self._dispatch("MKCOL")
+
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
+
+    return Handler
+
+
+class HttpWebDavTest(unittest.TestCase):
+    """走真实 HTTP（验证 urllib + PROPFIND XML 解析 + Basic 认证头）。"""
+
+    def test_roundtrip_over_http(self):
+        dav = FakeDav()
+        seen = []
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), _make_dav_handler(dav, seen))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            base = "http://127.0.0.1:{}/dav/".format(port)
+            with tempfile.TemporaryDirectory() as td:
+                _seed_local(td)
+                client = cloud_sync.WebDavClient(
+                    base_url=base, username="u", password="p",
+                    key_prefix="sff-deck", timeout=10)
+                info = client.test_connection()
+                self.assertTrue(info["ok"])
+                self.assertTrue(info["prefix_created"])
+
+                res = cloud_sync.upload_save(client, td, "1741611280", "620")
+                self.assertEqual(res["uploaded"], 2)
+
+                # 换一个新 client（重新走 PROPFIND + GET 清单）
+                client2 = cloud_sync.WebDavClient(
+                    base_url=base, username="u", password="p",
+                    key_prefix="sff-deck", timeout=10)
+                ov = cloud_sync.build_overview(td, client2)
+                self.assertEqual(len(ov["rows"]), 1)
+                self.assertEqual(ov["rows"][0]["state"], "in_sync")
+                self.assertEqual(ov["remote_error"], "")
+
+                # 清本地再拉回 → 内容一致
+                rdir = Path(td) / "userdata" / "1741611280" / "620" / "remote"
+                for p in sorted(rdir.rglob("*"), reverse=True):
+                    p.unlink() if p.is_file() else p.rmdir()
+                rdir.rmdir()
+                res2 = cloud_sync.download_save(client2, td, "1741611280", "620")
+                self.assertEqual(res2["downloaded"], 2)
+                self.assertEqual((rdir / "save.dat").read_bytes(), b"hello-save")
+                self.assertEqual(
+                    (rdir / "saves" / "slot1.sav").read_bytes(), b"x" * 100)
+
+                # Basic 认证头确实发出去了
+                self.assertTrue(any(h.startswith("Basic ") for h in seen))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+# --------------------------------------------------------------------------
+# 精简 Python 兼容（0.1.18 实机事故：Decky 的 Python 没有 xml.etree）
+# --------------------------------------------------------------------------
+
+class StdlibIndependenceTest(unittest.TestCase):
+    """cloud_sync 不得依赖 xml.etree / email.utils（Decky 精简 Python 缺 xml.etree）。"""
+
+    def test_import_and_parse_without_xml_module(self):
+        import subprocess
+        root = str(Path(__file__).resolve().parent.parent)
+        code = (
+            "import sys\n"
+            "sys.modules['xml'] = None\n"
+            "sys.modules['xml.etree'] = None\n"
+            "sys.path.insert(0, {root!r})\n"
+            "from sff_dd import cloud_sync\n"
+            "body = ("
+            "'<?xml version=\"1.0\"?>'\n"
+            "        '<d:multistatus xmlns:d=\"DAV:\">'\n"
+            "        '<d:response><d:href>/dav/sff-deck/</d:href>'\n"
+            "        '<d:propstat><d:prop>'\n"
+            "        '<d:resourcetype><d:collection/></d:resourcetype>'\n"
+            "        '</d:prop></d:propstat></d:response>'\n"
+            "        '<d:response><d:href>/dav/sff-deck/a.txt</d:href>'\n"
+            "        '<d:propstat><d:prop><d:resourcetype/>'\n"
+            "        '<d:getcontentlength>5</d:getcontentlength>'\n"
+            "        '<d:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT"
+            "</d:getlastmodified>'\n"
+            "        '</d:prop></d:propstat></d:response>'\n"
+            "        '</d:multistatus>')\n"
+            "entries = cloud_sync.WebDavClient._parse_propfind("
+            "body, 'http://h/dav/sff-deck/')\n"
+            "assert len(entries) == 1, entries\n"
+            "e = entries[0]\n"
+            "assert e['name'] == 'a.txt', e\n"
+            "assert e['size'] == 5, e\n"
+            "assert e['is_dir'] is False, e\n"
+            "assert e['mtime'] > 0, e\n"
+            "print('OK_NO_XML')\n"
+        ).format(root=root)
+        proc = subprocess.run([sys.executable, "-c", code],
+                              capture_output=True, text=True)
+        self.assertIn("OK_NO_XML", proc.stdout, proc.stderr)
+
+    def test_parse_http_date_formats(self):
+        self.assertGreater(
+            cloud_sync._parse_http_date("Mon, 01 Jan 2024 00:00:00 GMT"), 0)
+        self.assertGreater(
+            cloud_sync._parse_http_date("Mon, 01-Jan-2024 00:00:00 GMT"), 0)
+        self.assertGreater(
+            cloud_sync._parse_http_date("Sun Nov  6 08:49:37 1994"), 0)
+        self.assertEqual(cloud_sync._parse_http_date(""), 0.0)
+        self.assertEqual(cloud_sync._parse_http_date("not a date"), 0.0)
+
+    def test_propfind_handles_plain_namespace_and_entities(self):
+        amp = "\x26amp;"          # 源码里不写字面实体
+        body = (
+            '<?xml version="1.0"?>'
+            '<multistatus xmlns="DAV:">'
+            '<response><href>/dav/x/</href><propstat><prop>'
+            '<resourcetype><collection/></resourcetype>'
+            '</prop></propstat></response>'
+            '<response><href>/dav/x/a%20b%20%26.txt</href>'
+            '<propstat><prop><resourcetype/>'
+            '<getcontentlength>7</getcontentlength>'
+            '</prop></propstat></response>'
+            '</multistatus>')
+        entries = cloud_sync.WebDavClient._parse_propfind(
+            body, "http://h/dav/x/")
+        self.assertEqual(len(entries), 1)
+        # %26 → &（percent-decode）
+        self.assertEqual(entries[0]["name"], "a b " + "\x26" + ".txt")
+        self.assertEqual(entries[0]["size"], 7)
+
+        # href 里裸 & 不合法，服务器会写成实体（amp 变量），要还原成 &
+        body2 = ('<multistatus xmlns="DAV:"><response>'
+                 '<href>/dav/x/foo' + amp + 'bar.txt</href>'
+                 '<propstat><prop><resourcetype/></prop></propstat>'
+                 '</response></multistatus>')
+        entries2 = cloud_sync.WebDavClient._parse_propfind(
+            body2, "http://h/dav/x/")
+        self.assertEqual([e["name"] for e in entries2],
+                         ["foo" + "\x26" + "bar.txt"])
+
+
+# --------------------------------------------------------------------------
+# 0.1.21：自动同步配套（运行中 appid / 真拥有判定 / 两阶段拉取回滚）
+# --------------------------------------------------------------------------
+
+class AutoSyncHelpersTest(unittest.TestCase):
+    def test_running_game_appids_from_reaper_and_environ(self):
+        with tempfile.TemporaryDirectory() as proc:
+            d1 = Path(proc) / "101"
+            d1.mkdir()
+            (d1 / "cmdline").write_bytes(
+                b"/home/steam/reaper\x00SteamLaunch\x00AppId=620\x00--\x00")
+            d2 = Path(proc) / "102"
+            d2.mkdir()
+            (d2 / "environ").write_bytes(
+                b"PATH=/usr/bin\x00SteamAppId=570\x00HOME=/root\x00")
+            d3 = Path(proc) / "103"
+            d3.mkdir()
+            (d3 / "cmdline").write_bytes(b"/home/steam/reaper\x00AppId=0\x00")
+            (Path(proc) / "self").mkdir()
+            self.assertEqual(cloud_sync.running_game_appids(proc), {"620", "570"})
+
+    def test_running_game_appids_missing_proc_dir(self):
+        self.assertEqual(cloud_sync.running_game_appids("/nonexistent-proc"), set())
+
+    def test_steam_owned_state(self):
+        # 有 ManifestIds 版本锁 → 假拥有 → 允许方案 A（False）
+        self.assertFalse(cloud_sync.steam_owned_state({"12345"}, {"12345": "1"}))
+        # 无锁 + 无云开关 → 保守视为真拥有（True）
+        self.assertTrue(cloud_sync.steam_owned_state(set(), {"999": "1"}))
+        # 无锁 + 云开关 1 → 真拥有
+        self.assertTrue(cloud_sync.steam_owned_state(
+            set(), {"999": "1"}, cloud_enabled=True))
+
+    def test_list_local_save_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td)
+            self.assertEqual(cloud_sync.list_local_save_dirs(td),
+                             {"1741611280": ["620"]})
+            # 没有 remote/ 的 appid 目录不算
+            (Path(td) / "userdata" / "1741611280" / "999").mkdir()
+            self.assertEqual(cloud_sync.list_local_save_dirs(td),
+                             {"1741611280": ["620"]})
+
+    def test_read_remote_manifest(self):
+        dav = FakeDav()
+        client = _make_client(dav)
+        client.ensure_collection("1", "2")
+        client.put_bytes(b'{"version":1,"uploaded_at":123.0,"files":{}}',
+                         "1", "2", cloud_sync.MANIFEST_NAME)
+        uploaded_at, manifest = cloud_sync.read_remote_manifest(client, "1", "2")
+        self.assertEqual(uploaded_at, 123.0)
+        self.assertEqual(manifest.get("version"), 1)
+        uploaded_at2, manifest2 = cloud_sync.read_remote_manifest(client, "1", "3")
+        self.assertEqual(uploaded_at2, 0.0)
+        self.assertIsNone(manifest2)
+
+
+class TransactionalDownloadTest(unittest.TestCase):
+    def _prepare(self, td):
+        """本地先 upload 一份远端，再把本地改成「另一版」→ 拉取需要下载 2 个文件。"""
+        rdir = _seed_local(td)
+        dav = FakeDav()
+        client = _make_client(dav)
+        cloud_sync.upload_save(client, td, "1741611280", "620")
+        (rdir / "save.dat").write_bytes(b"local-version")
+        (rdir / "saves" / "slot1.sav").write_bytes(b"y" * 100)
+        return rdir, dav, client
+
+    def test_failure_during_phase1_leaves_local_untouched(self):
+        with tempfile.TemporaryDirectory() as td:
+            rdir, dav, client = self._prepare(td)
+            orig = dav.handle
+
+            def flaky(method, url, data=None, headers=None,
+                      allowed=(200, 201, 204, 207, 404, 405)):
+                if method == "GET" and "slot1.sav" in url:
+                    raise cloud_sync.WebDavError("模拟下载失败")
+                return orig(method, url, data, headers, allowed)
+
+            client._request = flaky
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.download_save(client, td, "1741611280", "620")
+            # 本地两个文件都还是改动后的内容（没有被换掉一半）
+            self.assertEqual((rdir / "save.dat").read_bytes(), b"local-version")
+            self.assertEqual((rdir / "saves" / "slot1.sav").read_bytes(), b"y" * 100)
+            # staging 已清理
+            self.assertFalse((rdir.parent / ".sff_staging").exists())
+
+    def test_cancel_mid_phase1_keeps_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            rdir, _dav, client = self._prepare(td)
+
+            class _Ev(object):
+                def __init__(self):
+                    self.calls = 0
+
+                def is_set(self):
+                    self.calls += 1
+                    return self.calls > 1      # 第 2 个文件时取消
+
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.download_save(client, td, "1741611280", "620",
+                                         cancel=_Ev())
+            self.assertEqual((rdir / "save.dat").read_bytes(), b"local-version")
+            self.assertEqual((rdir / "saves" / "slot1.sav").read_bytes(), b"y" * 100)
+            self.assertFalse((rdir.parent / ".sff_staging").exists())
+
+    def test_sha_mismatch_aborts_without_touching_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            rdir, dav, client = self._prepare(td)
+            # 篡改远端 slot1.sav（与 manifest 记录的 sha 不一致）
+            key = "/dav/sff-deck/1741611280/620/saves/slot1.sav"
+            self.assertIn(key, dav.files)
+            dav.files[key] = b"z" * 100
+            with self.assertRaises(cloud_sync.WebDavError):
+                cloud_sync.download_save(client, td, "1741611280", "620")
+            self.assertEqual((rdir / "save.dat").read_bytes(), b"local-version")
+            self.assertEqual((rdir / "saves" / "slot1.sav").read_bytes(), b"y" * 100)
+            self.assertFalse((rdir.parent / ".sff_staging").exists())
+
+
+# --------------------------------------------------------------------------
+# Steam Auto-Cloud（remotecache.vdf root != 0，实测 Animal Well root=12）
+# --------------------------------------------------------------------------
+
+class AutoCloudTest(unittest.TestCase):
+    VDF = (
+        '"813230"\n'
+        '{\n'
+        '\t"ChangeNumber"\t\t"0"\n'
+        '\t"Billy Basso/Animal Well/AnimalWell.sav"\n'
+        '\t{\n'
+        '\t\t"root"\t\t"12"\n'
+        '\t\t"size"\t\t"11"\n'
+        '\t\t"sha"\t\t"abc"\n'
+        '\t}\n'
+        '}\n'
+    )
+
+    def _seed(self, td, appid="813230"):
+        steam = Path(td) / "Steam"
+        ud = steam / "userdata" / "1741611280" / appid
+        ud.mkdir(parents=True, exist_ok=True)
+        (ud / "remotecache.vdf").write_text(self.VDF, encoding="utf-8")
+        pfx = (steam / "steamapps" / "compatdata" / appid / "pfx" / "drive_c"
+               / "users" / "steamuser" / "AppData" / "LocalLow"
+               / "Billy Basso" / "Animal Well")
+        pfx.mkdir(parents=True, exist_ok=True)
+        (pfx / "AnimalWell.sav").write_bytes(b"save-data-1")
+        return steam
+
+    def test_read_remotecache(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam = self._seed(td)
+            entries = cloud_sync.read_remotecache(steam, "1741611280", "813230")
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["rel"],
+                             "Billy Basso/Animal Well/AnimalWell.sav")
+            self.assertEqual(entries[0]["root"], "12")
+
+    def test_resolve_and_scan_autocloud(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam = self._seed(td)
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "813230")
+            self.assertIn("Billy Basso/Animal Well/AnimalWell.sav", files)
+            saves = cloud_sync.scan_local_saves(steam)
+            game = saves["1741611280"]["813230"]
+            self.assertEqual(game["file_count"], 1)
+            self.assertEqual(game["files"][0]["size"], len(b"save-data-1"))
+
+    def test_resolve_local_files_falls_back_to_autocloud_marker(self):
+        """刚装完没跑过、没有 remotecache：靠 pfx 里的 steam_autocloud.vdf 标记定位。"""
+        with tempfile.TemporaryDirectory() as td:
+            steam = Path(td) / "Steam"
+            gap = (steam / "steamapps" / "compatdata" / "813230" / "pfx" / "drive_c"
+                   / "users" / "steamuser" / "AppData" / "LocalLow"
+                   / "Billy Basso" / "Animal Well")
+            gap.mkdir(parents=True)
+            (gap / "steam_autocloud.vdf").write_text("x", encoding="utf-8")
+            (gap / "AnimalWell.sav").write_bytes(b"save-data-1")
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "813230")
+            self.assertIn("Billy Basso/Animal Well/AnimalWell.sav", files)
+
+    def test_list_local_save_dirs_includes_autocloud(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam = self._seed(td)
+            self.assertEqual(cloud_sync.list_local_save_dirs(steam),
+                             {"1741611280": ["813230"]})
+
+    def test_autocloud_upload_download_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam = self._seed(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            res = cloud_sync.upload_save(client, steam, "1741611280", "813230")
+            self.assertEqual(res["uploaded"], 1)
+            self.assertIn(
+                "/dav/sff-deck/1741611280/813230/"
+                "Billy%20Basso/Animal%20Well/AnimalWell.sav", dav.files)
+            # 删本地（模拟另一台）→ 拉取 → 落回 pfx 里同一位置
+            target = cloud_sync.locate_autocloud_file(
+                steam, "813230", "Billy Basso/Animal Well/AnimalWell.sav")
+            self.assertIsNotNone(target)
+            target.unlink()
+            res2 = cloud_sync.download_save(client, steam, "1741611280", "813230")
+            self.assertEqual(res2["downloaded"], 1)
+            self.assertEqual(target.read_bytes(), b"save-data-1")
+
+
+class RemoteAppidsTest(unittest.TestCase):
+    def test_list_remote_appids(self):
+        dav = FakeDav()
+        client = _make_client(dav)
+        client.ensure_collection()
+        client.ensure_collection("1741611280", "813230")
+        client.ensure_collection("1741611280", "620")
+        client.ensure_collection("1741611280", "config")   # 非数字不算
+        self.assertEqual(
+            cloud_sync.list_remote_appids(client, "1741611280"),
+            ["620", "813230"])
+
+
+class FirstPullAutoCloudTest(unittest.TestCase):
+    """另一台机器全新（无 userdata 目录 / 无 remotecache）→ 按 manifest 的 root 拉回。"""
+
+    def test_first_pull_uses_manifest_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 机器 A：Auto-Cloud 存档 → 上传（manifest 记 root=12）
+            steam_a = Path(td) / "A" / "Steam"
+            ud_a = steam_a / "userdata" / "1741611280" / "813230"
+            ud_a.mkdir(parents=True)
+            (ud_a / "remotecache.vdf").write_text(AutoCloudTest.VDF,
+                                                  encoding="utf-8")
+            pfx = (steam_a / "steamapps" / "compatdata" / "813230" / "pfx"
+                   / "drive_c" / "users" / "steamuser" / "AppData" / "LocalLow"
+                   / "Billy Basso" / "Animal Well")
+            pfx.mkdir(parents=True)
+            (pfx / "AnimalWell.sav").write_bytes(b"save-data-1")
+            dav = FakeDav()
+            client = _make_client(dav)
+            cloud_sync.upload_save(client, steam_a, "1741611280", "813230")
+
+            # 机器 B：全新 steam 根
+            steam_b = Path(td) / "B" / "Steam"
+            steam_b.mkdir(parents=True)
+            res = cloud_sync.download_save(client, steam_b, "1741611280", "813230")
+            self.assertEqual(res["downloaded"], 1)
+            target = (steam_b / "steamapps" / "compatdata" / "813230" / "pfx"
+                      / "drive_c" / "users" / "steamuser" / "AppData" / "LocalLow"
+                      / "Billy Basso" / "Animal Well" / "AnimalWell.sav")
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), b"save-data-1")
+
+
+    def test_first_pull_without_root_hint_uses_existing_parent_dir(self):
+        """云上 manifest 是旧版（无 root）上传的；本机 pfx 里已有该游戏目录 →
+        首次拉取应按「父目录存在」落到 LocalLow，而不是 remote/。"""
+        import hashlib as _hashlib
+        import json as _json
+        dav = FakeDav()
+        client = _make_client(dav)
+        client.ensure_collection("1741611280", "813230",
+                                 "Billy Basso", "Animal Well")
+        payload = b"save-data-1"
+        client.put_bytes(payload, "1741611280", "813230",
+                         "Billy Basso/Animal Well/AnimalWell.sav")
+        client.put_bytes(
+            _json.dumps({
+                "version": 1, "account": "1741611280", "appid": "813230",
+                "uploaded_at": 123.0,
+                "files": {"Billy Basso/Animal Well/AnimalWell.sav": {
+                    "size": len(payload),
+                    "sha256": _hashlib.sha256(payload).hexdigest(),
+                    "mtime": 1.0, "root": ""}},
+            }).encode("utf-8"),
+            "1741611280", "813230", cloud_sync.MANIFEST_NAME)
+
+        with tempfile.TemporaryDirectory() as td:
+            steam = Path(td) / "Steam"
+            gap = (steam / "steamapps" / "compatdata" / "813230" / "pfx"
+                   / "drive_c" / "users" / "steamuser" / "AppData" / "LocalLow"
+                   / "Billy Basso" / "Animal Well")
+            gap.mkdir(parents=True)
+            (gap / "steam_autocloud.vdf").write_text("x", encoding="utf-8")
+            res = cloud_sync.download_save(client, steam, "1741611280", "813230")
+            self.assertEqual(res["downloaded"], 1)
+            self.assertEqual((gap / "AnimalWell.sav").read_bytes(), payload)
+
+
+class ConsoleLogTest(unittest.TestCase):
+    def test_running_games_from_console_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "console_log.txt"
+            log.write_text(
+                "[2026-12-21 15:07:36] Game process updated : AppID 813230 \"x\" ProcID 1\n"
+                "[2026-12-21 15:07:54] Game process removed: AppID 813230 \"x\" ProcID 2\n"
+                "[2026-12-21 16:49:27] Game process updated : AppID 813230 \"x\" ProcID 3\n",
+                encoding="utf-8")
+            self.assertEqual(
+                cloud_sync.running_games_from_console_log(log), {"813230"})
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("[2026-12-21 16:51:09] Game process removed: "
+                         "AppID 813230 \"x\" ProcID 4\n")
+            self.assertEqual(
+                cloud_sync.running_games_from_console_log(log), set())
+
+    def test_missing_console_log_returns_empty(self):
+        self.assertEqual(
+            cloud_sync.running_games_from_console_log(
+                "/nonexistent/console_log.txt"),
+            set())
+
+
+if __name__ == "__main__":
+    unittest.main()

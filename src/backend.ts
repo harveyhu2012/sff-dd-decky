@@ -301,3 +301,128 @@ export const previewLua = callable<
 export const importLua = callable<
   [appId: string, text: string, path: string], LuaImportResponse
 >("import_lua");
+
+// ---------------- 方案 A：存档手动云同步（WebDAV） ----------------
+// 与 Steam 自己的云无关：只把 userdata/<账号>/<appid>/remote 与 WebDAV 双向搬运。
+export interface CloudSyncConfig {
+  url: string;
+  username: string;
+  password: string;
+  key_prefix: string;
+  allow_insecure_http: boolean;
+  allow_insecure_tls: boolean;
+}
+
+export interface CloudSaveFile {
+  rel: string;
+  size: number;
+  sha256?: string;
+  mtime: number;
+}
+
+export interface CloudSaveSide {
+  account: string;
+  appid: string;
+  files: CloudSaveFile[];
+  file_count: number;
+  total_size: number;
+  latest_mtime: number;
+}
+
+export type CloudSyncState =
+  | "empty" | "in_sync" | "local_only" | "remote_only"
+  | "local_newer" | "remote_newer" | "conflict";
+
+export interface CloudCompareResult {
+  state: CloudSyncState;
+  local_only: string[];
+  remote_only: string[];
+  same: string[];
+  changed_local: string[];
+  changed_remote: string[];
+  conflict: string[];
+}
+
+export interface CloudSyncRow {
+  account: string;
+  appid: string;
+  local: CloudSaveSide | null;
+  remote: CloudSaveSide | null;
+  state: string;
+  compare: CloudCompareResult;
+  /** Steam 真拥有（官方云接管）→ 方案 A 自动禁用 */
+  ownedBySteam?: boolean;
+  /** 用户对该 appid 手动「强制启用」过 */
+  forced?: boolean;
+  /** 该游戏此刻正在运行（拉取会被禁用） */
+  running?: boolean;
+}
+
+export interface CloudBackupItem {
+  account: string;
+  appid: string;
+  name: string;
+  path: string;
+  file_count: number;
+  total_size: number;
+  mtime: number;
+}
+
+export interface CloudRedirectStatus {
+  enabled: boolean;
+  reasons: string[];
+  config_path: string;
+  provider: string;
+}
+
+export interface CloudSyncResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  configured?: boolean;
+  config?: CloudSyncConfig;
+  steamRoot?: string;
+  steamRunning?: boolean;
+  cloudredirect?: CloudRedirectStatus;
+  rows?: CloudSyncRow[];
+  localAccounts?: string[];
+  remoteAccounts?: string[];
+  remoteError?: string;
+  backups?: CloudBackupItem[];
+  backupDir?: string;
+  /** 自动同步开关（游戏退出自动上传 + 定时自动拉取） */
+  autoSync?: boolean;
+  runningAppids?: string[];
+  /** {"账号/AppID": {upload, download}} 上次同步时间（POSIX 秒） */
+  lastSync?: Record<string, { upload?: number; download?: number }>;
+  forceAppids?: string[];
+}
+
+export const getCloudSync = callable<[], CloudSyncResponse>("get_cloud_sync");
+export const setCloudSyncConfig = callable<
+  [url: string, username: string, password: string, keyPrefix: string,
+   allowHttp: boolean, allowTls: boolean],
+  { ok: boolean; code?: string; message?: string; config?: CloudSyncConfig }
+>("set_cloud_sync_config");
+export const testCloudSync = callable<
+  [],
+  { ok: boolean; code?: string; message?: string; url?: string;
+    prefix?: string; prefix_created?: boolean; entries?: number }
+>("test_cloud_sync");
+export const startCloudSync = callable<
+  [account: string, appId: string, op: string, name: string, prune: boolean],
+  { ok: boolean; jobId?: string; code?: string; message?: string }
+>("start_cloud_sync");
+export const restoreCloudBackup = callable<
+  [account: string, appId: string, backupName: string],
+  { ok: boolean; code?: string; message?: string;
+    restored?: string; target?: string; safetyBackup?: string; warning?: string }
+>("restore_cloud_backup");
+export const setCloudSyncAuto = callable<
+  [enabled: boolean],
+  { ok: boolean; code?: string; message?: string; autoSync?: boolean }
+>("set_cloud_sync_auto");
+export const setCloudSyncForce = callable<
+  [appId: string, force: boolean],
+  { ok: boolean; code?: string; message?: string; forceAppids?: string[] }
+>("set_cloud_sync_force");

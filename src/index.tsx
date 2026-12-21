@@ -1,12 +1,13 @@
 ﻿import { DialogButton, Focusable, staticClasses, type GamepadEvent, GamepadButton } from "@decky/ui";
 import { definePlugin, routerHook } from "@decky/api";
-import { FaCog, FaDownload, FaGamepad, FaListUl } from "react-icons/fa";
+import { FaCloud, FaCog, FaDownload, FaGamepad, FaListUl } from "react-icons/fa";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ROUTE, getPendingTab, openTab, NAV_EVENT } from "./nav";
 import type { PageTab } from "./nav";
 import { DownloaderPage } from "./components/pages/DownloaderPage";
 import { QueuePage } from "./components/pages/QueuePage";
 import { LibraryPage } from "./components/pages/LibraryPage";
+import { CloudSyncPage } from "./components/pages/CloudSyncPage";
 import { SettingsPage } from "./components/pages/SettingsPage";
 import { formatBytes, useJobs } from "./lib/store";
 import { ActionButton, Muted, Row, Tag, UiStyles } from "./components/ui/primitives";
@@ -20,16 +21,17 @@ import type { AllGameItem } from "./backend";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261221-135948-5119";
+const BUILD_ID = "20261221-172030-5693";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "0.1.17";
+const VERSION = "0.1.27";
 
-const PAGES: PageTab[] = ["downloader", "queue", "library", "settings"];
+const PAGES: PageTab[] = ["downloader", "queue", "library", "cloud", "settings"];
 
 const TITLES: Record<PageTab, string> = {
   downloader: "获取游戏",
   queue: "任务队列",
   library: "已装游戏",
+  cloud: "存档同步",
   settings: "设置",
 };
 
@@ -107,6 +109,8 @@ function SffDeckPage() {
           active={tab === "queue"} onClick={() => setTab("queue")} buttonRef={navRef("queue")} />
         <NavItem icon={<FaDownload />} label={TITLES.library} active={tab === "library"}
           onClick={() => setTab("library")} buttonRef={navRef("library")} />
+        <NavItem icon={<FaCloud />} label={TITLES.cloud} active={tab === "cloud"}
+          onClick={() => setTab("cloud")} buttonRef={navRef("cloud")} />
         <NavItem icon={<FaCog />} label={TITLES.settings} active={tab === "settings"}
           onClick={() => setTab("settings")} buttonRef={navRef("settings")} />
         <div style={{ flex: 1 }} />
@@ -122,6 +126,7 @@ function SffDeckPage() {
         {tab === "downloader" ? <DownloaderPage /> : null}
         {tab === "queue" ? <QueuePage /> : null}
         {tab === "library" ? <LibraryPage /> : null}
+        {tab === "cloud" ? <CloudSyncPage /> : null}
         {tab === "settings" ? <SettingsPage /> : null}
       </Focusable>
     </Focusable>

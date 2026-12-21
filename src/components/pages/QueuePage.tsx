@@ -35,7 +35,10 @@ function JobRow({ job, autoFocus, refresh }: {
     : 0;
   const kindLabel = job.kind === "install" ? "安装"
     : job.kind === "uninstall" ? "卸载"
-    : job.kind === "verify" ? "校验" : "彻底清理";
+    : job.kind === "verify" ? "校验"
+    : job.kind === "cloud_upload" ? "存档上传"
+    : job.kind === "cloud_download" ? "存档拉取"
+    : "彻底清理";
 
   const openMenu = (e: MouseEvent) => {
     showContextMenu(
