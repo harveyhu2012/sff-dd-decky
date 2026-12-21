@@ -18,6 +18,8 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -29,8 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sff_dd import (acf_gen, appinfo, cdn, chunk_dl, deep_clean,  # noqa: E402
                     depotkeys, installer, libraries, library, lua_parse,
                     manifest, manifest_ids, manifest_sources, pipeline,
-                    sls_config, storesearch, uninstaller, vdf, vdf_keys,
-                    workcache)
+                    sls_config, storesearch, uninstaller, verify, vdf,
+                    vdf_keys, workcache)
 
 # UI 主题是纯函数部分（fit_scale）才会被测到；没有 tkinter 时跳过
 try:
@@ -155,6 +157,33 @@ def _make_manifest_one_chunk(depot_id, gid, filename, plain):
                + _f_bytes(5, bytes.fromhex(sha))
                + _f_bytes(6, chunk))
     payload = _f_bytes(1, mapping)
+    blob = struct.pack("<II", manifest.PAYLOAD_MAGIC, len(payload)) + payload
+    blob += struct.pack("<II", manifest.METADATA_MAGIC, len(metadata)) + metadata
+    return blob
+
+
+def _make_manifest_shared_chunk(depot_id, gid, names, plain):
+    """多个文件共享同一个 chunk sha 的 manifest。
+
+    回归用：Hades 的 5 份 ja.xnb、15 个 .shader 在 manifest 里就是多文件
+    共用同一个 chunk sha。
+    """
+    sha = hashlib.sha1(plain).hexdigest()
+    metadata = (_f_varint(manifest.META_DEPOT_ID, depot_id)
+                + _f_varint(manifest.META_GID, gid)
+                + _f_varint(manifest.META_FILE_NAMES_ENCRYPTED, 0)
+                + _f_varint(manifest.META_CB_DISK_ORIGINAL,
+                            len(plain) * max(1, len(names))))
+    chunk = (_f_bytes(1, bytes.fromhex(sha))
+             + _f_varint(3, 0) + _f_varint(4, len(plain)))
+    payload = b""
+    for n in names:
+        mapping = (_f_bytes(1, n.encode())
+                   + _f_varint(2, len(plain))
+                   + _f_varint(3, 0)
+                   + _f_bytes(5, bytes.fromhex(sha))
+                   + _f_bytes(6, chunk))
+        payload += _f_bytes(1, mapping)
     blob = struct.pack("<II", manifest.PAYLOAD_MAGIC, len(payload)) + payload
     blob += struct.pack("<II", manifest.METADATA_MAGIC, len(metadata)) + metadata
     return blob
@@ -2038,6 +2067,174 @@ class ChunkDlTest(unittest.TestCase):
             self.assertEqual(result["total"], 0)
             self.assertEqual((out / "a.bin").read_bytes(), plain)
 
+    def test_shared_chunk_writes_every_file(self):
+        """共享同一 chunk sha 的两个文件都要写（回归：旧逻辑只写其中一个）。"""
+        plain = b"z" * 256
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=plain):
+                result = chunk_dl.download_depot(mp, "00" * 32, out)
+            self.assertEqual((out / "a.bin").read_bytes(), plain)
+            self.assertEqual((out / "b.bin").read_bytes(), plain)
+            self.assertEqual(result["ok"], 2)
+
+    def test_shared_chunk_not_skipped_when_sibling_present(self):
+        """a.bin 已就绪时，共享同一 sha 的 b.bin 仍要下载写入（不能留全零占位）。"""
+        plain = b"y" * 256
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            out.mkdir()
+            (out / "a.bin").write_bytes(plain)
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=plain):
+                result = chunk_dl.download_depot(mp, "00" * 32, out)
+            self.assertEqual((out / "b.bin").read_bytes(), plain)
+            self.assertEqual(result["present"], 1)
+            self.assertEqual(result["ok"], 1)
+
+    def test_fresh_install_verify_before_ensure(self):
+        """预分配后置：全新安装时 verify 阶段文件还不存在（不先造全零再读）。"""
+        plain = b"q" * 256
+        blob = _make_manifest_one_chunk(1, 2, "a.bin", plain)
+        seen = []
+        real = chunk_dl.chunk_present
+
+        def spy(path, offset, cb, sha):
+            seen.append(Path(str(path)).exists())
+            return real(path, offset, cb, sha)
+
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl, "chunk_present", side_effect=spy), \
+                    mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                       return_value=plain):
+                result = chunk_dl.download_depot(mp, "00" * 32, out)
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(seen[0], "verify 时文件不应已存在（预分配应在 verify 之后）")
+            self.assertEqual((out / "a.bin").read_bytes(), plain)
+            self.assertEqual(result["ok"], 1)
+
+    def test_verified_cache_roundtrip(self):
+        """缓存走 JSON 三元组；0.1.13 的 "sha|rel|offset" 字符串仍可读。"""
+        items = {("aa" * 20, "x/y.bin", 123), ("bb" * 20, "z.bin", 0)}
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            out = Path(td) / "out"
+            chunk_dl._save_verified(mp, out, "1", "2", items)
+            self.assertEqual(chunk_dl._load_verified(mp, out, "1", "2"), items)
+
+            import json as _json
+            chunk_dl._verified_cache_path(mp).write_text(_json.dumps({
+                "gid": "2", "depot": "1", "out": str(out),
+                "items": ["cc|d/e.bin|7"]}), encoding="utf-8")
+            self.assertEqual(chunk_dl._load_verified(mp, out, "1", "2"),
+                             {("cc", "d/e.bin", 7)})
+
+    def test_verified_periodic_save(self):
+        """下载中途会周期落盘（间隔设 0 时每个 chunk 之后都存一次）。"""
+        plain = b"p" * 256
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        saved = []
+
+        def spy(*a, **kw):
+            saved.append(a)
+
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl, "_VERIFIED_SAVE_INTERVAL", 0.0), \
+                    mock.patch.object(chunk_dl, "_save_verified", side_effect=spy), \
+                    mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                       return_value=plain):
+                chunk_dl.download_depot(mp, "00" * 32, out)
+            self.assertGreaterEqual(len(saved), 2)
+
+    def test_encrypted_chunk_gets_32byte_aes_key(self):
+        """回归（0.1.13~0.1.15）：verify 循环里的 `key = _chunk_key(...)`
+        覆盖了外层 AES key → 加密 chunk 全部报「key 必须是 32 字节」。"""
+        plain = b"e" * 256
+        blob = _make_manifest_one_chunk(1, 2, "enc.bin", plain)
+        seen = []
+
+        def fake_dec(ct, key):
+            seen.append(key)
+            return plain
+
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=b"X" * 512), \
+                    mock.patch.object(chunk_dl, "aes_symmetric_decrypt",
+                                      side_effect=fake_dec):
+                result = chunk_dl.download_depot(mp, "11" * 32, out)
+            self.assertEqual(result["fail"], 0)
+            self.assertTrue(seen, "应当走 AES 解密分支")
+            self.assertEqual(seen[0], bytes.fromhex("11" * 32))
+            self.assertEqual((out / "enc.bin").read_bytes(), plain)
+
+    def test_interrupt_returns_without_waiting_futures(self):
+        """回归（0.1.15「暂停停不下来」）：sink 抛 KeyboardInterrupt 时必须
+        立刻返回，不能等已提交的 future（with 块 __exit__ = wait=True）。"""
+        plain = b"q" * 256
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def fetch(*a, **kw):
+            with lock:
+                calls["n"] += 1
+                n = calls["n"]
+            if n == 1:
+                return plain
+            time.sleep(2.0)          # 模拟慢网络：第 2 个 chunk 卡住
+            raise RuntimeError("slow")
+
+        def sink(ev):
+            if isinstance(ev, dict) and ev.get("type") == "chunk_ok":
+                raise KeyboardInterrupt("cancelled")
+
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   side_effect=fetch):
+                t0 = time.time()
+                with self.assertRaises(KeyboardInterrupt):
+                    chunk_dl.download_depot(mp, "00" * 32, out, workers=1,
+                                            progress=sink)
+                dt = time.time() - t0
+        self.assertLess(dt, 1.0, "暂停/取消不该等已经排队/在跑的 future")
+
+    def test_verify_stage_emits_progress(self):
+        """verify 阶段要按步长回报 verify_progress（否则几十秒内暂停没反应）。"""
+        plain = b"v" * 256
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        events = []
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl, "_VERIFY_PROGRESS_EVERY", 1), \
+                    mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                      return_value=plain):
+                chunk_dl.download_depot(mp, "00" * 32, out,
+                                        progress=events.append)
+        kinds = [e.get("type") for e in events if isinstance(e, dict)]
+        self.assertIn("verify_progress", kinds)
+
     @unittest.skipUnless(chunk_dl.HAVE_PYCRYPTODOME, "需要 pycryptodome")
     def test_decrypt_filename(self):
         import base64
@@ -2771,6 +2968,131 @@ class GamepadRobustTest(unittest.TestCase):
         result = gamepad.find_devices()
         for path, label in result:
             self.assertTrue(str(path).startswith("/dev/input/event"))
+
+
+class VerifyTest(unittest.TestCase):
+    """sff_dd.verify：已装游戏的「验证文件完整性 + 自动修复」（Steam 同款）。"""
+
+    KEY = "00" * 32      # 文件名未加密的测试 manifest，key 只需 64 位 hex
+
+    @staticmethod
+    def _manifest(td, plain, fname="a.bin"):
+        mp = Path(td) / "1_2.manifest"
+        mp.write_bytes(_make_manifest_one_chunk(1, 2, fname, plain))
+        return mp
+
+    def test_verify_depot_ok(self):
+        plain = b"v" * 300
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, plain)
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "a.bin").write_bytes(plain)
+            r = verify.verify_depot(mp, self.KEY, "1", game, repair=True)
+            self.assertEqual(r["checked"], 1)
+            self.assertEqual(r["bad"], 0)
+            self.assertEqual(r["repaired"], 0)
+
+    def test_verify_depot_repairs_corrupt(self):
+        """内容被改坏（同长度）→ 校验发现 → 自动重下写回。"""
+        plain = b"v" * 300
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, plain)
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "a.bin").write_bytes(b"?" * len(plain))
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=plain):
+                r = verify.verify_depot(mp, self.KEY, "1", game, repair=True)
+            self.assertEqual(r["bad"], 1)
+            self.assertEqual(r["repaired"], 1)
+            self.assertEqual(r["failed"], 0)
+            self.assertEqual((game / "a.bin").read_bytes(), plain)
+
+    def test_verify_depot_repairs_missing_file(self):
+        """整个文件缺失 → 校验失败 → 修复要能新建文件并写入。"""
+        plain = b"v" * 300
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, plain)
+            game = Path(td) / "game"
+            game.mkdir()
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=plain):
+                r = verify.verify_depot(mp, self.KEY, "1", game, repair=True)
+            self.assertEqual(r["bad"], 1)
+            self.assertEqual(r["repaired"], 1)
+            self.assertEqual((game / "a.bin").read_bytes(), plain)
+
+    def test_verify_depot_bad_key_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, b"v" * 10)
+            with self.assertRaises(ValueError):
+                verify.verify_depot(mp, "00", "1", td)
+
+    def test_find_manifest_in_depotcache(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / "depotcache"
+            cache.mkdir()
+            f = cache / "1_2.manifest"
+            f.write_bytes(b"x")
+            self.assertEqual(verify.find_manifest(td, "1", "2"), f)
+            self.assertIsNone(verify.find_manifest(td, "1", "3"))
+
+    def test_verify_emits_progress_with_bytes(self):
+        """校验要发结构化进度（bytes/bytes_total）——队列页的进度条靠它。"""
+        plain = b"v" * 300
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, plain)
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "a.bin").write_bytes(plain)
+            events = []
+            r = verify.verify_depot(mp, self.KEY, "1", game,
+                                    progress=events.append)
+            self.assertEqual(r["bytes_total"], 300)
+            kinds = [e.get("type") for e in events if isinstance(e, dict)]
+            self.assertIn("verify_start", kinds)
+            self.assertIn("verify_progress", kinds)
+            prog = [e for e in events
+                    if isinstance(e, dict) and e.get("type") == "verify_progress"]
+            self.assertEqual(prog[-1]["done"], 1)
+            self.assertEqual(prog[-1]["total"], 1)
+            self.assertEqual(prog[-1]["bytes"], 300)
+            self.assertEqual(prog[-1]["bytes_total"], 300)
+
+    def test_verify_game_accumulates_bytes_across_depots(self):
+        """多 depot：后一个 depot 的字节进度要接在前一个的 base 上，进度条不倒退。"""
+        p1, p2 = b"a" * 100, b"b" * 200
+        with tempfile.TemporaryDirectory() as td:
+            m1 = Path(td) / "1_1.manifest"
+            m1.write_bytes(_make_manifest_one_chunk(1, 1, "a.bin", p1))
+            m2 = Path(td) / "2_2.manifest"
+            m2.write_bytes(_make_manifest_one_chunk(2, 2, "b.bin", p2))
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "a.bin").write_bytes(p1)
+            (game / "b.bin").write_bytes(p2)
+            events = []
+            with mock.patch.object(
+                    verify, "find_manifest",
+                    side_effect=lambda root, d, g: m1 if str(d) == "1" else m2), \
+                    mock.patch.object(verify.library, "describe",
+                                      return_value={"game_dir": str(game)}), \
+                    mock.patch.object(verify.library, "list_acf_depots",
+                                      return_value={"1": "1", "2": "2"}), \
+                    mock.patch.object(verify.depotkeys, "get_keys",
+                                      return_value={"1": self.KEY,
+                                                    "2": self.KEY}):
+                r = verify.verify_game("100", td, repair=False,
+                                       progress=events.append)
+            self.assertEqual(r["checked"], 2)
+            prog = [e for e in events
+                    if isinstance(e, dict) and e.get("type") == "verify_progress"]
+            self.assertEqual(prog[-1]["bytes"], 300)
+            self.assertEqual(prog[-1]["bytes_total"], 300)
+            starts = [e for e in events
+                      if isinstance(e, dict) and e.get("type") == "verify_start"]
+            self.assertEqual([s["bytes"] for s in starts], [0, 100])
 
 
 if __name__ == "__main__":

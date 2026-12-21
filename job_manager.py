@@ -35,13 +35,17 @@ class Job(object):
 
     def __init__(self, job_id, kind, appid, name=""):
         self.id = job_id
-        # kind: install / uninstall / deep_clean
+        # kind: install / uninstall / deep_clean / verify
         self.kind = kind
         self.appid = str(appid)
         self.name = name or ""
 
-        self.status = "queued"        # queued / running / done / failed / cancelled
+        self.status = "queued"        # queued / running / done / failed / cancelled / paused
         self.phase = ""               # 人读阶段文本（查询/下载/解密/落盘...）
+        # 本次「停止」的语义：cancel = 取消（清掉已下载）；pause = 暂停（保留，可续传）
+        self.cancel_mode = "cancel"
+        # 可选回调：真正被「取消」时调用（用于删 <work>/<appid> 下载缓存）
+        self.on_cancel = None
         self.bytes_done = 0
         self.bytes_total = 0
         self.error = ""
@@ -62,10 +66,12 @@ class Job(object):
         with self._logs_lock:
             self._logs.append(str(text))
 
-    def set_phase(self, text):
+    def set_phase(self, text, log=True):
+        """更新阶段文本；``log=False`` 时只改 phase 不写日志（高频进度用）。"""
         if text:
             self.phase = str(text)
-            self.log(self.phase)
+            if log:
+                self.log(self.phase)
 
     def set_progress(self, done, total):
         try:
@@ -97,7 +103,20 @@ class Job(object):
         self.finished_at = time.time()
         self.log("[取消] 用户请求停止")
 
+    def finish_paused(self):
+        """暂停：保留已下载的文件，等用户手动「继续」。"""
+        self.status = "paused"
+        self.finished_at = 0.0
+        self.log("[暂停] 已暂停（已下载的进度已保留，可随时继续）")
+
     def cancel(self):
+        """取消：结束后会删掉已下载的缓存（与 Steam 的 Cancel 一致）。"""
+        self.cancel_mode = "cancel"
+        self.cancel_event.set()
+
+    def pause(self):
+        """暂停：停线程但保留文件（与 Steam 的 Pause 一致）。"""
+        self.cancel_mode = "pause"
         self.cancel_event.set()
 
     @property
@@ -166,11 +185,13 @@ class JobManager(object):
     def _busy(self):
         return self._current is not None and not self._current.finished_at
 
-    def submit(self, kind, appid, name="", target=None, on_event=None):
+    def submit(self, kind, appid, name="", target=None, on_event=None,
+               on_cancel=None):
         """提交任务。target = callable(job) 在工作线程执行。
 
         on_event(job, event_type) 可选，在状态变化时于工作线程回调，
         供 Decky 后端发 toast（不得阻塞）。
+        on_cancel(job) 可选，任务被**取消**（不是暂停）时调用（删下载缓存）。
         返回 (job, error)。error 非 None 表示拒绝（互斥/参数）。
 
         注意：self._lock 是不可重入 Lock，持锁期间绝不能再调用
@@ -187,6 +208,7 @@ class JobManager(object):
                     return None, "duplicate"
             self._seq += 1
             job = Job("{}-{}".format(kind, self._seq), kind, appid, name)
+            job.on_cancel = on_cancel
             self._jobs[job.id] = job
             self._order.append(job.id)
             self._targets[job.id] = target
@@ -210,20 +232,20 @@ class JobManager(object):
                         pass
                 target(job)
                 if job.cancelled:
-                    job.finish_cancelled()
+                    self._finish_interrupted(job)
                 elif job.status == "running":
                     # target 正常返回但没显式收尾：视为成功
                     job.finish_ok()
             except Exception as exc:  # 工作线程兜底，绝不让线程静默死亡
                 if job.cancelled:
-                    job.finish_cancelled()
+                    self._finish_interrupted(job)
                 else:
                     job.log(traceback.format_exc(-3))
                     job.finish_error(str(exc))
             except BaseException as exc:
                 # KeyboardInterrupt / SystemExit：sff_dd 的进度回调用
-                # KeyboardInterrupt 请求取消，必须接住并归档，否则 Job 卡在 running
-                job.finish_cancelled()
+                # KeyboardInterrupt 请求停止，必须接住并归档，否则 Job 卡在 running
+                self._finish_interrupted(job)
                 if not isinstance(exc, KeyboardInterrupt):
                     job.log("异常退出：{!r}".format(exc))
             finally:
@@ -272,17 +294,17 @@ class JobManager(object):
                         pass
                 next_target(next_job)
                 if next_job.cancelled:
-                    next_job.finish_cancelled()
+                    self._finish_interrupted(next_job)
                 elif next_job.status == "running":
                     next_job.finish_ok()
             except Exception as exc:
                 if next_job.cancelled:
-                    next_job.finish_cancelled()
+                    self._finish_interrupted(next_job)
                 else:
                     next_job.log(traceback.format_exc(-3))
                     next_job.finish_error(str(exc))
             except BaseException as exc:
-                next_job.finish_cancelled()
+                self._finish_interrupted(next_job)
                 if not isinstance(exc, KeyboardInterrupt):
                     next_job.log("异常退出：{!r}".format(exc))
             finally:
@@ -300,33 +322,61 @@ class JobManager(object):
                          daemon=True).start()
 
     # ------------------------------------------------------------------
-    def cancel(self, job_id):
+    def _finish_interrupted(self, job):
+        """任务被停止时的收尾：按 cancel_mode 区分「暂停」与「取消」。
+
+        * pause：状态标 paused，**保留** <work>/<appid>（下次继续即断点续传）；
+        * cancel：状态标 cancelled，并调用 on_cancel（删下载缓存，与 Steam 一致）。
+        """
+        if job.cancel_mode == "pause":
+            job.finish_paused()
+            return
+        job.finish_cancelled()
+        cb = getattr(job, "on_cancel", None)
+        if cb is not None:
+            try:
+                cb(job)
+            except Exception as exc:  # noqa: BLE001 - 清理失败不能影响归档
+                job.log("[清理] 删除下载缓存失败：{}".format(exc))
+
+    def cancel(self, job_id, mode="cancel"):
+        """取消 / 暂停任务。
+
+        :param mode: ``"cancel"``（默认，取消并删已下载）或 ``"pause"``（暂停，保留）。
+        """
         job = self._jobs.get(str(job_id))
         if job is None:
             return False
-        job.cancel()
+        if mode == "pause":
+            job.pause()
+        else:
+            job.cancel()
         # 排队中的任务立即归档（不占队列位）
+        queued_hit = False
         with self._lock:
             if job in self._queue and job.status == "queued":
                 self._queue.remove(job)
                 self._targets.pop(job.id, None)
                 self._on_events.pop(job.id, None)
-                job.finish_cancelled()
+                queued_hit = True
+        if queued_hit:
+            self._finish_interrupted(job)
         return True
 
     def get(self, job_id):
         return self._jobs.get(str(job_id))
 
     def active_appids(self):
-        """当前内存中活跃（running/queued）任务的 appid 集合。
+        """当前内存中活跃（running/queued/paused）任务的 appid 集合。
 
         供 get_interrupted 过滤持久化文件用：jobs.json 里既有上次进程
-        遗留的中断条目，也有本进程正在跑的任务——后者不算「中断」。
+        遗留的中断条目，也有本进程正在跑/已暂停的任务——后者不算「中断」。
+        （paused 也算：它已经在队列里可见、可继续，不需要再弹提示条。）
         """
         with self._lock:
             out = set()
             for job in self._jobs.values():
-                if job.status in ("running", "queued"):
+                if job.status in ("running", "queued", "paused"):
                     out.add(str(job.appid))
             for job in self._queue:
                 out.add(str(job.appid))
@@ -415,7 +465,8 @@ class JobManager(object):
         entries = []
         for jid in self._order:
             job = self._jobs.get(jid)
-            if job is not None and job.status in ("running", "queued"):
+            # paused 也要落盘：重启后要能把它恢复成「已暂停」的队列项
+            if job is not None and job.status in ("running", "queued", "paused"):
                 entries.append({
                     "id": job.id, "kind": job.kind, "appid": job.appid,
                     "name": job.name, "bytesDone": job.bytes_done,
@@ -460,6 +511,45 @@ class JobManager(object):
                 os.remove(path)
             except OSError:
                 pass
+
+    def restore_paused(self, entries):
+        """把上次未完成的条目（jobs.json）恢复成队列里的 ``paused`` 记录。
+
+        Steam 式语义：启动后自动把队列恢复出来，但全部停在「已暂停」，
+        由用户手工点「继续」（不再弹「是否恢复队列」的提示条）。
+        返回恢复的条数。
+        """
+        count = 0
+        with self._lock:
+            for e in entries or []:
+                try:
+                    appid = str(e.get("appid", ""))
+                    if not appid.isdigit():
+                        continue
+                    jid = str(e.get("id") or "install-{}".format(appid))
+                    if jid in self._jobs:
+                        continue
+                    job = Job(jid, str(e.get("kind") or "install"),
+                              appid, e.get("name") or "")
+                    job.status = "paused"
+                    job.bytes_done = int(e.get("bytesDone") or 0)
+                    job.bytes_total = int(e.get("bytesTotal") or 0)
+                    job.started_at = float(e.get("startedAt") or time.time())
+                    job.log("[恢复] 上次未完成，已暂停；点「继续」接着下")
+                    self._jobs[job.id] = job
+                    self._order.append(job.id)
+                    # 保持 jobId 序号单调，避免后续 submit 撞 id
+                    try:
+                        suffix = int(jid.rsplit("-", 1)[-1])
+                        self._seq = max(self._seq, suffix)
+                    except (ValueError, IndexError):
+                        pass
+                    count += 1
+                except Exception:
+                    continue
+            if count:
+                self._persist_write()
+        return count
 
 
 # 模块级单例：Decky 后端 main.py 直接 import 使用

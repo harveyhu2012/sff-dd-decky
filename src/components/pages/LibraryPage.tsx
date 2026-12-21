@@ -1,9 +1,10 @@
 import { DialogButton, ConfirmModal, Menu, MenuItem, showModal, showContextMenu } from "@decky/ui";
 import { FaFolderOpen } from "react-icons/fa";
 import {
-  listAllGames, pinManifests, startUninstall,
+  listAllGames, pinManifests, startUninstall, startVerify,
 } from "../../backend";
 import type { AllGameItem } from "../../backend";
+import { openTab } from "../../nav";
 import { formatBytes, usePollingAny } from "../../lib/store";
 import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
@@ -64,6 +65,16 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
   );
   const items = [
     pinItem,
+    <MenuItem key="verify" onSelected={() => {
+      // 校验是后台任务：成功后切到队列页，那里有进度条；失败要弹窗说原因
+      // （之前 void 掉返回值，点了「一点反应都没」）。
+      void startVerify(game.appid, game.name).then((r) => {
+        if (r.ok) openTab("queue");
+        else showReport("校验启动失败", [r.message ?? "未知原因"]);
+      }).catch((e) => showReport("校验启动失败", [String(e)]));
+    }}>
+      校验文件（自动修复）
+    </MenuItem>,
     <MenuItem key="uninstall" tone="destructive" onSelected={() => confirmUninstall(game)}>
       卸载游戏
     </MenuItem>,

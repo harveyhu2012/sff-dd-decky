@@ -11,6 +11,7 @@ export const TONE_COLORS: Record<string, string> = {
   done: "#5cba47",
   failed: "#e05a5a",
   cancelled: "#8b929a",
+  paused: WARNING,
   files_ok: "#5cba47",
   files_missing: "#e05a5a",
 };
@@ -21,6 +22,7 @@ export const TONE_LABELS: Record<string, string> = {
   done: "完成",
   failed: "失败",
   cancelled: "已取消",
+  paused: "已暂停",
 };
 
 export const UI_CSS = `

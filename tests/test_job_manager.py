@@ -104,6 +104,16 @@ class TestJobManager(unittest.TestCase):
             waited += step
         return job.finished_at != 0
 
+    @staticmethod
+    def _wait_status(job, want, timeout=5.0):
+        """等待 job.status 变成 want（paused 的 finished_at 恒为 0，不能用 _wait_finished）。"""
+        deadline = threading.Event()
+        waited = 0.0
+        while job.status != want and waited < timeout:
+            deadline.wait(0.01)
+            waited += 0.01
+        return job.status == want
+
     def test_reject_when_busy(self):
         mgr = JobManager()
         started = threading.Event()     # target_a 已进入
@@ -272,6 +282,110 @@ class TestJobManager(unittest.TestCase):
         self.assertEqual(mgr.drop_finished("5", ("failed", "cancelled")), 1)
         self.assertEqual([s["appId"] for s in mgr.snapshot_all()], ["6"])
         self.assertEqual(mgr.drop_finished("99"), 0)
+
+
+    # ---- 暂停 / 取消清理 / 重启恢复（Steam 式语义，2026-12-21） ----
+
+    def test_pause_keeps_files_and_status_paused(self):
+        """暂停：停线程但状态为 paused，且**不**调用 on_cancel（保留已下载）。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+        cleaned = []
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            raise KeyboardInterrupt("pause")
+
+        job, err = mgr.submit("install", "7", target=blocker,
+                              on_cancel=lambda j: cleaned.append(j.appid))
+        self.assertIsNone(err)
+        self.assertTrue(started.wait(5.0))
+        self.assertTrue(mgr.cancel(job.id, "pause"))
+        release.set()
+        self.assertTrue(self._wait_status(job, "paused"))
+        self.assertEqual(cleaned, [])            # 暂停不删下载缓存
+        self.assertEqual(job.finished_at, 0.0)   # paused 不算「已结束」
+
+    def test_cancel_cleans_via_on_cancel(self):
+        """取消（Steam 式）：状态 cancelled，并且调用 on_cancel 删已下载。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+        cleaned = []
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            raise KeyboardInterrupt("cancel")
+
+        job, err = mgr.submit("install", "8", target=blocker,
+                              on_cancel=lambda j: cleaned.append(j.appid))
+        self.assertIsNone(err)
+        self.assertTrue(started.wait(5.0))
+        self.assertTrue(mgr.cancel(job.id))       # 默认 mode=cancel
+        release.set()
+        self.assertTrue(self._wait_finished(mgr, job))
+        self.assertEqual(job.status, "cancelled")
+        self.assertEqual(cleaned, ["8"])
+
+    def test_queued_cancel_and_pause(self):
+        """排队中的任务：暂停→paused；取消→cancelled + on_cancel。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+        cleaned = []
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            job.finish_ok()
+
+        job_a, _ = mgr.submit("install", "1", target=blocker)
+        self.assertTrue(started.wait(5.0))
+        job_b, _ = mgr.submit("install", "2", target=lambda j: j.finish_ok())
+        job_c, _ = mgr.submit("install", "3", target=lambda j: j.finish_ok(),
+                              on_cancel=lambda j: cleaned.append(j.appid))
+        self.assertEqual(job_b.status, "queued")
+        mgr.cancel(job_b.id, "pause")
+        mgr.cancel(job_c.id, "cancel")
+        self.assertEqual(job_b.status, "paused")
+        self.assertEqual(job_c.status, "cancelled")
+        self.assertEqual(cleaned, ["3"])
+        release.set()
+        self.assertTrue(self._wait_finished(mgr, job_a))
+
+    def test_restore_paused_and_persist_roundtrip(self):
+        """重启恢复：jobs.json → restore_paused → paused 记录；paused 也会被落盘。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            mgr = JobManager()
+            mgr.set_persist_dir(td)
+            entries = [{"id": "install-4", "kind": "install", "appid": "1145360",
+                        "name": "Hades", "bytesDone": 123, "bytesTotal": 456,
+                        "startedAt": 1.5}]
+            self.assertEqual(mgr.restore_paused(entries), 1)
+            job = mgr.get("install-4")
+            self.assertIsNotNone(job)
+            self.assertEqual(job.status, "paused")
+            self.assertEqual((job.bytes_done, job.bytes_total), (123, 456))
+
+            # 再「重启」一次：paused 必须还在 jobs.json 里
+            mgr2 = JobManager()
+            mgr2.set_persist_dir(td)
+            again = mgr2.load_interrupted()
+            self.assertEqual([e["appid"] for e in again], ["1145360"])
+            mgr2.restore_paused(again)
+            # 恢复后新 submit 的 jobId 不能和恢复出来的撞
+            new_job, err = mgr2.submit("install", "99",
+                                       target=lambda j: j.finish_ok())
+            self.assertIsNone(err)
+            self.assertNotEqual(new_job.id, "install-4")
+            self.assertTrue(self._wait_finished(mgr2, new_job))
+            # 等收尾（finally 里的 _persist_write）落完，避免 Windows 上删临时目录撞文件锁
+            if mgr2._worker is not None:
+                mgr2._worker.join(2.0)
 
 
 if __name__ == "__main__":

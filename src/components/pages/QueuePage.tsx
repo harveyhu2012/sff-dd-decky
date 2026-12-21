@@ -1,13 +1,9 @@
 import { DialogButton, Menu, MenuItem, showContextMenu } from "@decky/ui";
-import { FaGamepad, FaListUl, FaRedo } from "react-icons/fa";
-import { useEffect, useState } from "react";
-import {
-  dismissInterrupted, getInterrupted, removeJob, startInstall,
-} from "../../backend";
-import type { InterruptedJob } from "../../backend";
+import { FaGamepad, FaListUl } from "react-icons/fa";
+import { removeJob, startInstall } from "../../backend";
 import type { JobSnapshot } from "../../lib/types";
-import { cancelJobById, formatBytes, useJobs } from "../../lib/store";
-import { ActionButton, Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
+import { cancelJobById, formatBytes, pauseJobById, resumeJobById, useJobs } from "../../lib/store";
+import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
 import { GameArt } from "../ui/GameArt";
 
 // SFF: 方案 B——队列行 A 键打开菜单（取消/重试入菜单），
@@ -28,20 +24,35 @@ async function retryJobRecord(job: JobSnapshot, refresh?: () => void) {
 function JobRow({ job, autoFocus, refresh }: {
   job: JobSnapshot; autoFocus: boolean; refresh?: () => void;
 }) {
-  const canCancel = job.status === "queued" || job.status === "running";
+  // Steam 式语义：运行中可「暂停」或「取消（删已下载）」；已暂停可「继续」或「取消」
+  const canPause = job.status === "queued" || job.status === "running";
+  const canResume = job.status === "paused";
+  const canCancel = job.status === "queued" || job.status === "running" || job.status === "paused";
   const canRetry = (job.status === "failed" || job.status === "cancelled") && job.kind === "install";
   const canClear = job.status === "done" || job.status === "failed" || job.status === "cancelled";
   const progress = job.bytesTotal > 0
     ? Math.min(100, Math.round((job.bytesDone / job.bytesTotal) * 100))
     : 0;
-  const kindLabel = job.kind === "install" ? "安装" : job.kind === "uninstall" ? "卸载" : "彻底清理";
+  const kindLabel = job.kind === "install" ? "安装"
+    : job.kind === "uninstall" ? "卸载"
+    : job.kind === "verify" ? "校验" : "彻底清理";
 
   const openMenu = (e: MouseEvent) => {
     showContextMenu(
       <Menu label={job.name || ("AppID " + job.appId)}>
+        {canPause ? (
+          <MenuItem onSelected={() => void pauseJobById(job.id)}>
+            暂停
+          </MenuItem>
+        ) : null}
+        {canResume ? (
+          <MenuItem onSelected={() => void resumeJobById(job.id)}>
+            继续
+          </MenuItem>
+        ) : null}
         {canCancel ? (
-          <MenuItem onSelected={() => void cancelJobById(job.id)}>
-            取消任务
+          <MenuItem tone="destructive" onSelected={() => void cancelJobById(job.id)}>
+            取消（并删除已下载）
           </MenuItem>
         ) : null}
         {canRetry ? (
@@ -102,65 +113,11 @@ function JobRow({ job, autoFocus, refresh }: {
   );
 }
 
-// 中断任务提示条：上次未完成的安装，一键继续（断点续传）。
-// activeAppIds：当前内存中仍在跑/排队的 appid——同一 appid 的正
-// 在下载任务不算「中断」（重进插件页面误报的实机修复 2026-12-18）。
-function InterruptedBar({ onDismiss, activeAppIds }: {
-  onDismiss: () => void; activeAppIds: Set<string>;
-}) {
-  const [items, setItems] = useState<InterruptedJob[]>([]);
-  useEffect(() => {
-    getInterrupted().then((r) => {
-      if (r.ok && r.items) {
-        setItems(r.items.filter((it) => !activeAppIds.has(String(it.appid))));
-      }
-    }).catch(() => undefined);
-    // 只在挂载时拉一次；activeAppIds 由父组件每轮轮询更新
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  if (!items.length) return null;
-  const first = items[0];
-  const resume = async () => {
-    for (const it of items) {
-      await startInstall(it.appid, it.name);
-    }
-    onDismiss();
-  };
-  const ignore = async () => {
-    await dismissInterrupted();
-    onDismiss();
-  };
-
-  return (
-    <Column style={{
-      background: "rgba(240,166,58,0.12)", border: "1px solid rgba(240,166,58,0.4)",
-      borderRadius: 6, padding: 10, gap: 8,
-    }}>
-      <Row>
-        <Muted style={{ flex: 1 }}>
-          上次有 {items.length} 个未完成的任务（{first.name || "AppID " + first.appid}
-          {items.length > 1 ? " 等" : ""}）。已下载的进度已保留，继续即从断点续传。
-        </Muted>
-      </Row>
-      <Row style={{ gap: 6 }}>
-        <ActionButton variant="primary" onClick={() => void resume()}>
-          <FaRedo /> 继续
-        </ActionButton>
-        <ActionButton onClick={() => void ignore()}>忽略</ActionButton>
-      </Row>
-    </Column>
-  );
-}
-
+// SFF: 「上次未完成的任务」不再用提示条——后端启动时已把它们恢复成队列里的
+// paused 记录（Steam 式语义：自动恢复队列，全部暂停，手工「继续」）。
 export function QueuePage() {
   const [jobs, refreshJobs, rpcError] = useJobs();
   const visible = [...jobs].reverse(); // 最近的在前
-  const [interruptedGone, setInterruptedGone] = useState(false);
-  // 当前活跃任务的 appid 集合（running/queued）——防误报中断条
-  const activeAppIds = new Set(
-    jobs.filter((j) => j.status === "running" || j.status === "queued")
-        .map((j) => String(j.appId)));
 
   return (
     <div style={{ padding: "4px 20px" }}>
@@ -168,16 +125,13 @@ export function QueuePage() {
       <SectionTitle aside={visible.length ? <Muted>{visible.length} 条记录</Muted> : undefined}>
         任务队列
       </SectionTitle>
-      {!interruptedGone && !rpcError && activeAppIds.size === 0 ? (
-        <InterruptedBar onDismiss={() => setInterruptedGone(true)} activeAppIds={activeAppIds} />
-      ) : null}
       {rpcError && visible.length === 0 ? (
         <EmptyState icon={<FaListUl />} title="后端通信失败" body={rpcError} />
       ) : visible.length === 0 ? (
         <EmptyState
           icon={<FaGamepad />}
           title="没有任务"
-          body="去「获取游戏」搜索并点击封面安装。安装中可随时取消；Steam 重启后重新发起即从断点续传。"
+          body="去「获取游戏」搜索并点击封面安装。安装中可暂停（保留进度）或取消（删掉已下载）；重启后未完成的任务会以「已暂停」恢复，点「继续」即可续传。"
         />
       ) : (
         <Column style={{ gap: 6 }}>

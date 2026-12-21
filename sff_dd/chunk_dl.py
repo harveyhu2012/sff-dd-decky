@@ -23,6 +23,7 @@ import lzma
 import os
 import struct
 import subprocess
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -255,9 +256,13 @@ def safe_relpath(name):
 
 
 def write_at(path, data, offset):
-    """按偏移写文件（优先 ``os.pwrite``，避免并发 seek 竞争）。"""
+    """按偏移写文件（优先 ``os.pwrite``，避免并发 seek 竞争）。
+
+    ``O_CREAT`` 兜底：预分配已后置（见 ``download_depot``），万一目标文件
+    还没被 ``_ensure_size`` 建出来也不至于 FileNotFoundError。
+    """
     if hasattr(os, "pwrite"):
-        fd = os.open(str(path), os.O_WRONLY)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT, 0o666)
         try:
             os.pwrite(fd, data, offset)
         finally:
@@ -281,6 +286,18 @@ def chunk_present(path, offset, cb, sha):
         return len(data) == cb and hashlib.sha1(data).hexdigest() == sha
     except Exception:
         return False
+
+
+def _chunk_key(chunk, rel):
+    """chunk 的身份键：(sha, rel, offset)。
+
+    **不能用 sha 当全局键**：Steam manifest 里同一个 chunk sha 可以被多个
+    文件共享（例如 Hades 的 5 份 ja.xnb 字体、15 个 .shader）。旧实现按 sha
+    去重，验证到其中一个文件后就把其余文件从下载列表里剔掉，它们只剩下
+    ``_ensure_size`` 预分配的全零占位（2026-12-21 Hades 报 "Shader file read
+    error / did not compile" 就是这个原因）。
+    """
+    return (chunk["sha"], rel, int(chunk.get("offset", 0) or 0))
 
 
 def _ensure_size(path, size):
@@ -318,6 +335,15 @@ def _process_one(item, key, depot_id, out):
     return rel, offset, len(plain), mode
 
 
+# 下载过程中每隔多少秒把「已验证」集合落盘一次：中断后再跑时可省掉
+# 重读早已写完的那几十 GB（以前只在整轮结束才写，断了就全丢）。
+_VERIFIED_SAVE_INTERVAL = 30.0
+
+# verify 阶段每多少个 chunk 回报一次进度（sink 里检查 cancelled 的检查点：
+# 没有它的话校验 2 万个 chunk 的几十秒内点暂停毫无反应）。
+_VERIFY_PROGRESS_EVERY = 500
+
+
 def _verified_cache_path(manifest_path):
     """verify_existing 结果的缓存文件（与 manifest 同目录）。"""
     p = Path(manifest_path)
@@ -325,10 +351,14 @@ def _verified_cache_path(manifest_path):
 
 
 def _load_verified(manifest_path, out, depot_id, gid):
-    """读取上次 verify 命中的 sha 集合（命中还需配合 _size_ok 才可信）。
+    """读取上次 verify 命中的 ``(sha, rel, offset)`` 集合（命中还需配合 _size_ok 才可信）。
 
-    没有它时，重试一次要把整份 11.9 GB 从盘上读出来算 sha1（Hades 实测
-    20~60 s）；有它之后只做 stat，不读盘。
+    没有它时，重试一次要把整份盘上的数据读出来算 sha1（Hades 11.9 GB 实测
+    3.9 s / A Way Out 22.2 GB 7.7 s）；有它之后只做 stat，不读盘。
+
+    旧版缓存里存的是裸 sha 列表（键 ``shas``），那正是「共享 chunk 被误判
+    已存在」的根源，一律不复用（等同没有缓存，会重新校验一次）。
+    0.1.13 的 ``"sha|rel|offset"`` 字符串仍可读（兼容），新写的是 JSON 三元组。
     """
     try:
         data = json.loads(_verified_cache_path(manifest_path)
@@ -336,19 +366,30 @@ def _load_verified(manifest_path, out, depot_id, gid):
         if (str(data.get("gid", "")) == str(gid)
                 and str(data.get("depot", "")) == str(depot_id)
                 and data.get("out") == str(Path(out))):
-            return set(data.get("shas") or [])
+            items = set()
+            for raw in (data.get("items") or []):
+                if isinstance(raw, (list, tuple)) and len(raw) == 3:
+                    sha, rel, off = raw
+                    if sha and rel:
+                        items.add((str(sha), str(rel), int(off or 0)))
+                elif isinstance(raw, str):      # 0.1.13 的 "sha|rel|offset"
+                    parts = raw.split("|")
+                    if len(parts) == 3 and parts[0] and parts[1]:
+                        items.add((parts[0], parts[1], int(parts[2] or 0)))
+            return items
     except Exception:
         pass
     return set()
 
 
-def _save_verified(manifest_path, out, depot_id, gid, shas):
+def _save_verified(manifest_path, out, depot_id, gid, items):
     path = _verified_cache_path(manifest_path)
     try:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(
             {"gid": str(gid), "depot": str(depot_id),
-             "out": str(Path(out)), "shas": sorted(shas)}),
+             "out": str(Path(out)),
+             "items": [[s, r, int(o)] for s, r, o in sorted(items)]}),
             encoding="utf-8")
         os.replace(str(tmp), str(path))
     except OSError:
@@ -366,15 +407,32 @@ def _size_ok(path, offset, cb):
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+def _shutdown_pool(pool):
+    """取消所有还没开始的 future，并立刻返回（不等在跑的任务）。
+
+    **不能用** ``with ThreadPoolExecutor(...)``：它的 ``__exit__`` 等价于
+    ``shutdown(wait=True)``，会把已提交的全部 future 等完（一个 2 万 chunk
+    的 depot 能卡几分钟）——这就是「点暂停/取消停不下来」的根因。
+    """
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except TypeError:              # Python < 3.9 没有 cancel_futures 参数
+        pool.shutdown(wait=False)
+
+
 def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
                    workers=8, verify_existing=True, limit=None, progress=None):
     """下载并组装一个 depot 的所有文件。
 
     :param progress: 可选回调 ``progress(event: dict)``；事件 type 见下：
-        ``start`` / ``verified`` / ``chunk_ok`` / ``chunk_fail`` / ``done``。
+        ``start`` / ``verified`` / ``verify_progress`` / ``chunk_ok`` /
+        ``chunk_fail`` / ``done``。
     :return: ``{ok, fail, bytes, present, total}``
     """
-    key = bytes.fromhex(depot_key_hex)
+    # 命名要分清：aes_key = 32 字节 AES 密钥；_chunk_key() 是
+    # (sha, rel, offset) 三元组。0.1.13 曾把 verify 循环里的变量也叫 key，
+    # 把这里覆盖掉 → 加密 chunk 全部报「key 必须是 32 字节」。
+    aes_key = bytes.fromhex(depot_key_hex)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -388,6 +446,8 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
     plan = []
     total_bytes = 0
     file_count = 0
+    sizes = {}
+    empty_rels = set()          # 没有 chunk 的文件（0 字节等）：不会进 remaining，单独建
     for idx, m in enumerate(mappings):
         if m["flags"] & 0x40:
             continue
@@ -397,11 +457,14 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
             continue
         target = out / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        _ensure_size(target, m["size"])
+        sizes[rel] = m["size"]
         file_count += 1
         total_bytes += m["size"]
-        for chunk in m["chunks"]:
-            plan.append((chunk, rel))
+        if m["chunks"]:
+            for chunk in m["chunks"]:
+                plan.append((chunk, rel))
+        else:
+            empty_rels.add(rel)
 
     host = cdn.pick_fastest_host()
     _emit(progress, {"type": "host", "host": host or "(默认顺序)"})
@@ -414,33 +477,51 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
         cached = _load_verified(manifest_path, out, depot_id, gid)
         todo = []
         for ch, rel in plan:
-            if ch["sha"] in cached and _size_ok(out / rel,
-                                                ch.get("offset", 0),
-                                                ch.get("cb_original", 0)):
-                present.add(ch["sha"])          # 上次校验过 + 文件长度对 => 不再读盘
+            ckey = _chunk_key(ch, rel)
+            if ckey in cached and _size_ok(out / rel,
+                                           ch.get("offset", 0),
+                                           ch.get("cb_original", 0)):
+                present.add(ckey)               # 上次校验过 + 文件长度对 => 不再读盘
             else:
                 todo.append((ch, rel))
         if todo:
-            with ThreadPoolExecutor(max_workers=max(4, workers * 2)) as pool:
+            pool = ThreadPoolExecutor(max_workers=max(4, workers * 2))
+            try:
                 futures = {
                     pool.submit(chunk_present, out / rel,
                                 ch.get("offset", 0),
-                                ch.get("cb_original", 0), ch["sha"]): ch["sha"]
+                                ch.get("cb_original", 0), ch["sha"]):
+                        _chunk_key(ch, rel)
                     for ch, rel in todo
                 }
-                for fut in as_completed(futures):
+                for n, fut in enumerate(as_completed(futures), 1):
                     try:
                         if fut.result():
                             present.add(futures[fut])
                     except Exception:
                         pass
+                    # 每 N 个回报一次：sink 里检查 cancelled → 暂停/取消能及时生效
+                    if n % _VERIFY_PROGRESS_EVERY == 0:
+                        _emit(progress, {"type": "verify_progress",
+                                         "done": n, "total": len(todo)})
+            finally:
+                _shutdown_pool(pool)
 
-    remaining = [it for it in plan if it[0]["sha"] not in present]
+    remaining = [it for it in plan if _chunk_key(it[0], it[1]) not in present]
     _emit(progress, {"type": "verified", "present": len(present),
                      "remaining": len(remaining)})
 
     if limit:
         remaining = remaining[:limit]
+
+    # 预分配（truncate）放在「校验 + 决定要下什么」之后：
+    #   * 全新安装时文件还不存在 → chunk_present 第一行就 `not exists → False`
+    #     （不再先把 20 GB 造出来当全零再读一遍；实测 22.21 GB 7.7 s → ~0 s）；
+    #   * 续传时文件已存在 → 照旧逐 chunk SHA1，跳过已完成的块；
+    #   * 写盘前必须保证目标文件存在（write_at 是 O_WRONLY，只在兜底里 O_CREAT）。
+    need_ensure = empty_rels | {rel for _ch, rel in remaining}
+    for rel in sorted(need_ensure):
+        _ensure_size(out / rel, sizes.get(rel, 0))
 
     if not remaining:
         _save_verified(manifest_path, out, depot_id, gid, present)
@@ -452,10 +533,12 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
     ok = fail = done_bytes = 0
     total = len(remaining)
     errors = []
-    done_shas = set()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    done_keys = set()
+    last_saved = time.time()
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {
-            pool.submit(_process_one, item, key, depot_id, out): item
+            pool.submit(_process_one, item, aes_key, depot_id, out): item
             for item in remaining
         }
         for n, fut in enumerate(as_completed(futures), 1):
@@ -463,9 +546,14 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
                 rel, _offset, size, mode = fut.result()
                 ok += 1
                 done_bytes += size
-                done_shas.add(futures[fut][0]["sha"])
+                done_keys.add(_chunk_key(futures[fut][0], futures[fut][1]))
                 _emit(progress, {"type": "chunk_ok", "done": n, "total": total,
                                  "rel": rel, "bytes": done_bytes, "mode": mode})
+                # 周期落盘：中断后再跑时，本轮已确认的块不必重读校验
+                if time.time() - last_saved >= _VERIFIED_SAVE_INTERVAL:
+                    _save_verified(manifest_path, out, depot_id, gid,
+                                   present | done_keys)
+                    last_saved = time.time()
             except Exception as exc:
                 fail += 1
                 item = futures[fut]
@@ -474,8 +562,14 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
                     errors.append("{}: {}".format(item[1], reason))
                 _emit(progress, {"type": "chunk_fail", "done": n, "total": total,
                                  "rel": item[1], "reason": reason})
+    finally:
+        # 暂停/取消时 sink 会抛 KeyboardInterrupt：必须不等剩余 future 立刻返回；
+        # 本轮已确认的 chunk 顺手落盘，继续时不用重读。
+        _shutdown_pool(pool)
+        if done_keys:
+            _save_verified(manifest_path, out, depot_id, gid, present | done_keys)
 
-    _save_verified(manifest_path, out, depot_id, gid, present | done_shas)
+    _save_verified(manifest_path, out, depot_id, gid, present | done_keys)
     result = {"ok": ok, "fail": fail, "bytes": done_bytes,
               "present": len(present), "total": total, "errors": errors}
     _emit(progress, dict(result, type="done", depot=depot_id))

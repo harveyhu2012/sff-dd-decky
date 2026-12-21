@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  cancelJob, getEnvironment, getJobs,
+  cancelJob, getEnvironment, getJobs, pauseJob, resumeJob,
 } from "../backend";
 import type {
   Environment, JobSnapshot,
@@ -92,6 +92,24 @@ export function usePollingAny<T>(fn: () => Promise<T>, intervalMs = 15000):
 export async function cancelJobById(jobId: string): Promise<boolean> {
   try {
     const r = await cancelJob(jobId);
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function pauseJobById(jobId: string): Promise<boolean> {
+  try {
+    const r = await pauseJob(jobId);
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function resumeJobById(jobId: string): Promise<boolean> {
+  try {
+    const r = await resumeJob(jobId);
     return r.ok;
   } catch {
     return false;

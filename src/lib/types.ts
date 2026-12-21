@@ -3,11 +3,11 @@
 
 export type PageTab = "downloader" | "queue" | "library" | "settings";
 
-export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled" | "paused";
 
 export interface JobSnapshot {
   id: string;
-  kind: "install" | "uninstall" | "deep_clean" | string;
+  kind: "install" | "uninstall" | "deep_clean" | "verify" | string;
   appId: string;
   name: string;
   status: JobStatus;

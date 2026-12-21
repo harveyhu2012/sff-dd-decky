@@ -180,6 +180,15 @@ export const startUninstall = callable<
 export const cancelJob = callable<
   [jobId: string], { ok: boolean }
 >("cancel_job");
+export const pauseJob = callable<
+  [jobId: string], { ok: boolean }
+>("pause_job");
+export const resumeJob = callable<
+  [jobId: string], { ok: boolean; jobId?: string; code?: string; message?: string }
+>("resume_job");
+export const startVerify = callable<
+  [appId: string, name: string], { ok: boolean; jobId?: string; code?: string; message?: string }
+>("start_verify");
 export const removeJob = callable<
   [jobId: string], { ok: boolean; message?: string }
 >("remove_job");

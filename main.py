@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import zipfile
@@ -36,7 +37,7 @@ import job_manager
 # 惰性加载 = 首次 RPC 调用时才 import，成功后终身缓存。
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
-_ENGINE_EXPECTED = ("register", "lua_parse", "manifest_sources")  # 新版引擎必须含的模块（升级完整性检查）
+_ENGINE_EXPECTED = ("register", "lua_parse", "manifest_sources", "verify")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
@@ -44,6 +45,7 @@ appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
 lua_parse = manifest_sources = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
+sff_verify = None
 
 
 def _ensure_engine():
@@ -57,6 +59,7 @@ def _ensure_engine():
     global lua_parse, manifest_sources
     global sff_library, sff_manifest, manifest_ids, pipeline
     global storesearch, uninstaller
+    global sff_verify
     if _engine_loaded:
         return True
     with _ENGINE_LOCK:
@@ -81,7 +84,8 @@ def _ensure_engine():
                                 installer, library as sff_library, lua_parse,
                                 manifest as sff_manifest, manifest_ids,
                                 manifest_sources, pipeline,
-                                register, storesearch, uninstaller)
+                                register, storesearch, uninstaller,
+                                verify as sff_verify)
             _ENGINE_ERROR = ""
             _engine_loaded = True
             decky.logger.info("sff_dd 引擎惰性加载成功")
@@ -97,7 +101,7 @@ def _ensure_engine():
             appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
             lua_parse = manifest_sources = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
-            storesearch = uninstaller = None
+            storesearch = uninstaller = sff_verify = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
             try:
                 with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
@@ -1122,6 +1126,23 @@ def _job_progress_sink(job):
             decky.logger.warning("[安装 %s] chunk 失败 %s: %s",
                                  job.appid, event.get("rel"),
                                  event.get("reason"))
+        elif kind == "verify_start":
+            # 校验开始：先给进度条一个总量（bytesTotal），队列页立刻能画出 0%
+            job.set_progress(int(event.get("bytes") or 0),
+                             int(event.get("bytes_total") or 0))
+            job.set_phase("校验 {} 个文件 / {} 个 chunk …".format(
+                event.get("files"), event.get("chunks")), log=False)
+        elif kind == "verify_progress":
+            # 校验进度：verify.py 的事件带 bytes_total → 推进度条
+            # （QueuePage 绿条读 bytesDone/bytesTotal）；chunk_dl 的「下载前
+            # 校验已有文件」事件没有字节，只更新 phase 文本。两者都不刷日志。
+            # 同时是暂停/取消的检查点——sink 开头有
+            # `if job.cancelled: raise KeyboardInterrupt`。
+            if "bytes_total" in event:
+                job.set_progress(int(event.get("bytes") or 0),
+                                 int(event.get("bytes_total") or 0))
+            job.set_phase("校验中 {}/{} 个 chunk …".format(
+                event.get("done"), event.get("total")), log=False)
         elif kind == "done":
             # depot 收尾：把该 depot 实际字节数并入 base，供下一个 depot 接力
             done_bytes = int(event.get("bytes") or 0)
@@ -1138,6 +1159,51 @@ def _job_progress_sink(job):
         else:
             job.log(pipeline.format_event(event) if pipeline else str(event))
     return sink
+
+
+def _cleanup_install_work(appid):
+    """删掉 ``<work>/<appid>`` —— 取消安装时清掉已下载缓存（对齐 Steam 的 Cancel）。
+
+    注意：**暂停**（pause）不走这里（暂停要保留文件以便续传）。
+    """
+    path = install_work_dir(appid)
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _run_verify_job(job, appid):
+    """校验任务体：Steam 式「验证文件完整性」—— 发现坏块直接修复。"""
+    if sff_verify is None:
+        raise RuntimeError("校验模块 sff_verify 未加载（请重装插件）")
+    steam_root = detect_steam_root()
+    if not steam_root:
+        raise RuntimeError("找不到 Steam 根目录")
+    job.set_phase("== 校验 {}（发现坏块直接修复）==".format(appid))
+    report = sff_verify.verify_game(
+        appid, steam_root, repair=True,
+        workers=resolve_workers(load_settings()),
+        progress=_job_progress_sink(job))
+    lines = [
+        "校验完成：检查 {} 个 chunk；异常 {}；已修复 {}；失败 {}（{:.1f}s）".format(
+            report.get("checked", 0), report.get("bad", 0),
+            report.get("repaired", 0), report.get("failed", 0),
+            report.get("seconds", 0.0)),
+    ]
+    for d in report.get("depots") or []:
+        if d.get("error"):
+            lines.append("  depot {}: 跳过（{}）".format(
+                d.get("depot"), d.get("error")))
+        for s in (d.get("samples") or [])[:5]:
+            lines.append("  [{}] {}".format(d.get("depot"), s))
+    # 队列卡片显示的是 error || phase —— 把结果摘要写进 phase，
+    # 否则校验结束后卡片上还挂着「校验中 …」，看着像没反应。
+    job.set_phase(lines[0], log=False)
+    job.finish_ok("\n".join(lines))
 
 
 def _run_install_job(job, appid):
@@ -1535,9 +1601,12 @@ class Plugin:
         job_manager.job_manager.set_persist_dir(
             os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "jobs"))
         interrupted = job_manager.job_manager.load_interrupted()
-        if interrupted:
-            decky.logger.info("发现 %d 个上次未完成的任务（可在队列页继续）",
-                              len(interrupted))
+        # Steam 式语义：启动后自动把上次的队列恢复出来，但全部停在「已暂停」，
+        # 由用户手工点「继续」（不再弹「是否恢复队列」的提示条）。
+        restored = job_manager.job_manager.restore_paused(interrupted)
+        if restored:
+            decky.logger.info(
+                "已把 %d 个上次未完成的任务恢复为「已暂停」（队列页可继续）", restored)
         if _ENGINE_ERROR:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
@@ -1792,16 +1861,17 @@ class Plugin:
                         "message": "AppID 必须是数字"}
             job, error = job_manager.job_manager.submit(
                 "install", normalized, name,
-                target=lambda j: _run_install_job(j, normalized))
+                target=lambda j: _run_install_job(j, normalized),
+                on_cancel=lambda j: _cleanup_install_work(j.appid))
             if error:
                 message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
                            else "已有任务进行中" if error == "busy"
                            else error)
                 return {"ok": False, "code": error, "message": message}
-            # 重试场景：新任务已入队 → 清掉同 appid 的旧失败/取消记录
+            # 重试 / 继续场景：新任务已入队 → 清掉同 appid 的旧失败/取消/已暂停记录
             try:
                 job_manager.job_manager.drop_finished(
-                    normalized, ("failed", "cancelled"))
+                    normalized, ("failed", "cancelled", "paused"))
             except Exception:
                 pass
             return {"ok": True, "jobId": job.id}
@@ -1836,8 +1906,52 @@ class Plugin:
             decky.logger.exception("start_uninstall failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
 
+    async def start_verify(self, app_id: str, name: str = "") -> dict:
+        """校验已安装游戏的文件完整性（发现坏块直接修复）——Steam 同款。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            normalized = str(app_id).strip()
+            if not normalized.isdigit():
+                return {"ok": False, "code": "invalid_app_id",
+                        "message": "AppID 必须是数字"}
+            job, error = job_manager.job_manager.submit(
+                "verify", normalized, name,
+                target=lambda j: _run_verify_job(j, normalized))
+            if error:
+                message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
+                           else "已有任务进行中" if error == "busy"
+                           else error)
+                return {"ok": False, "code": error, "message": message}
+            return {"ok": True, "jobId": job.id}
+        except Exception as exc:
+            decky.logger.exception("start_verify failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
     async def cancel_job(self, job_id: str) -> dict:
-        return {"ok": job_manager.job_manager.cancel(str(job_id))}
+        """取消任务：与 Steam 的 Cancel 一致 —— 同时删掉已下载的缓存。"""
+        return {"ok": job_manager.job_manager.cancel(str(job_id), "cancel")}
+
+    async def pause_job(self, job_id: str) -> dict:
+        """暂停任务：与 Steam 的 Pause 一致 —— 保留已下载内容，可随时继续。"""
+        return {"ok": job_manager.job_manager.cancel(str(job_id), "pause")}
+
+    async def resume_job(self, job_id: str) -> dict:
+        """继续一个已暂停的安装任务（重新入队 → 走 verify 续传）。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        job = job_manager.job_manager.get(str(job_id))
+        if job is None:
+            return {"ok": False, "code": "not_found", "message": "任务不存在"}
+        if job.status != "paused":
+            return {"ok": False, "code": "not_paused",
+                    "message": "只有「已暂停」的任务可以继续"}
+        if job.kind != "install":
+            return {"ok": False, "code": "bad_kind",
+                    "message": "只有安装任务支持继续"}
+        return await self.start_install(job.appid, job.name)
 
     async def remove_job(self, job_id: str) -> dict:
         """队列页「清理」：移除一条已结束的任务记录。"""
