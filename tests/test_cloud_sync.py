@@ -892,6 +892,81 @@ class AutoCloudTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"save-data-1")
 
 
+class SavedGamesRootTest(unittest.TestCase):
+    """0.1.32：Auto-Cloud root 9 = ``%USERPROFILE%/Saved Games``（实测 Hades II）。"""
+
+    VDF = (
+        '"1145350"\n'
+        '{\n'
+        '\t"ChangeNumber"\t\t"2"\n'
+        '\t"Hades II/Profile1.sav"\n'
+        '\t{\n'
+        '\t\t"root"\t\t"9"\n'
+        '\t\t"size"\t\t"44501"\n'
+        '\t\t"sha"\t\t"abc"\n'
+        '\t}\n'
+        '}\n'
+    )
+
+    def _seed(self, td):
+        steam = Path(td) / "Steam"
+        ud = steam / "userdata" / "1741611280" / "1145350"
+        ud.mkdir(parents=True, exist_ok=True)
+        (ud / "remotecache.vdf").write_text(self.VDF, encoding="utf-8")
+        d = (steam / "steamapps" / "compatdata" / "1145350" / "pfx"
+             / "drive_c" / "users" / "steamuser" / "Saved Games" / "Hades II")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "Profile1.sav").write_bytes(b"save-data-2")
+        (d / "steam_autocloud.vdf").write_text("x", encoding="utf-8")
+        return steam, d
+
+    def test_resolve_and_scan_saved_games_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, d = self._seed(td)
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "1145350")
+            self.assertIn("Hades II/Profile1.sav", files)
+            self.assertEqual(files["Hades II/Profile1.sav"], d / "Profile1.sav")
+            saves = cloud_sync.scan_local_saves(steam)
+            game = saves["1741611280"]["1145350"]
+            self.assertEqual(game["file_count"], 1)
+            self.assertEqual(game["files"][0]["rel"], "Hades II/Profile1.sav")
+
+    def test_marker_fallback_in_saved_games(self):
+        """没有 remotecache：靠 Saved Games/Hades II/steam_autocloud.vdf 兜底。"""
+        with tempfile.TemporaryDirectory() as td:
+            steam = Path(td) / "Steam"
+            d = (steam / "steamapps" / "compatdata" / "1145350" / "pfx"
+                 / "drive_c" / "users" / "steamuser" / "Saved Games" / "Hades II")
+            d.mkdir(parents=True)
+            (d / "steam_autocloud.vdf").write_text("x", encoding="utf-8")
+            (d / "Profile1.sav").write_bytes(b"save-data-2")
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "1145350")
+            self.assertIn("Hades II/Profile1.sav", files)
+
+    def test_autocloud_target_root9_maps_to_saved_games(self):
+        with tempfile.TemporaryDirectory() as td:
+            users = (Path(td) / "Steam" / "steamapps" / "compatdata"
+                     / "1145350" / "pfx" / "drive_c" / "users")
+            (users / "steamuser").mkdir(parents=True)
+            target = cloud_sync.autocloud_target(
+                Path(td) / "Steam", "1145350", "Hades II/New.sav", "9")
+            norm = str(target).replace("\\", "/")
+            self.assertIn("/steamuser/Saved Games/Hades II/New.sav", norm)
+
+    def test_upload_writes_root9_into_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, _d = self._seed(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            res = cloud_sync.upload_save(client, steam, "1741611280", "1145350")
+            self.assertEqual(res["uploaded"], 1)
+            manifest = cloud_sync._parse_manifest(
+                client.get_bytes("1741611280", "1145350",
+                                 cloud_sync.MANIFEST_NAME))
+            self.assertEqual(
+                manifest["files"]["Hades II/Profile1.sav"]["root"], "9")
+
+
 class RemoteAppidsTest(unittest.TestCase):
     def test_list_remote_appids(self):
         dav = FakeDav()

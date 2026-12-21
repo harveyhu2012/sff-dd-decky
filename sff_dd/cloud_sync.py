@@ -649,10 +649,14 @@ def read_remotecache(steam_root, account, appid):
 
 _AUTOCLOUD_SUBDIRS = (
     "AppData/LocalLow", "AppData/Local", "AppData/Roaming", "Documents",
+    # 0.1.32：实测 Hades II（1145350）的 Auto-Cloud root=9 落在
+    # ``%USERPROFILE%/Saved Games``（pfx/drive_c/users/<user>/Saved Games/…）；
+    # 以前没有这个候选根 → resolve_local_files 找不到存档 → 自动同步整条跳过
+    "Saved Games",
 )
 
 
-def _autocloud_user_roots(steam_root, appid):
+def _autocloud_user_roots(steam_root, appid, include_user=True):
     """Proton 前缀里可能放 Auto-Cloud 存档的目录候选（pfx/drive_c/users/*/…）。"""
     base = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
             / "pfx" / "drive_c" / "users")
@@ -668,7 +672,8 @@ def _autocloud_user_roots(steam_root, appid):
             cand = user / sub
             if cand.is_dir():
                 roots.append(cand)
-        roots.append(user)          # 兜底：用户根
+        if include_user:
+            roots.append(user)      # 兜底：用户根（walk 时不要带上，太慢）
     return roots
 
 
@@ -706,17 +711,16 @@ def locate_autocloud_parent(steam_root, appid, rel):
 
 
 def _autocloud_marker_files(steam_root, appid):
-    """没有 remotecache 时的兜底：在 pfx 的 ``AppData/LocalLow`` 里找
+    """没有 remotecache 时的兜底：在 pfx 的 Auto-Cloud 候选根里找
     ``steam_autocloud.vdf`` 标记文件，把它所在目录的其它文件当作 Auto-Cloud 存档
-    （rel = 相对 LocalLow 的路径，与上次上传时的 rel 布局一致）。
+    （rel = 相对该候选根的路径，与上次上传时的 rel 布局一致）。
 
-    只在 LocalLow 下 walk（Unity 游戏的 persistentDataPath），文件很少、很快。
+    0.1.32：不再只限 ``AppData/LocalLow`` —— Hades II 的标记在
+    ``Saved Games/Hades II/steam_autocloud.vdf``。候选根不含 ``steamuser``
+    用户根（``include_user=False``），避免全盘 walk。
     """
     out = {}
-    for root in _autocloud_user_roots(steam_root, appid):
-        base = str(root).replace("\\", "/")
-        if not base.endswith("/AppData/LocalLow"):
-            continue
+    for root in _autocloud_user_roots(steam_root, appid, include_user=False):
         try:
             for dirpath, dirnames, filenames in os.walk(str(root)):
                 if "steam_autocloud.vdf" in filenames:
@@ -740,7 +744,7 @@ def autocloud_target(steam_root, appid, rel, root_hint=""):
     """拉取时 Auto-Cloud 文件的落盘目标。
 
     顺序：文件已存在 → 用它；rel 的父目录已存在（pfx 里 Auto-Cloud 痕迹）→ 用它；
-    否则按 root 编号映射（12→LocalLow / 9→Local / 8→Roaming）；再兜底 LocalLow。
+    否则按 root 编号映射（12→LocalLow / 9→Saved Games / 8→Roaming）；再兜底 LocalLow。
     """
     existing = locate_autocloud_file(steam_root, appid, rel)
     if existing is not None:
@@ -750,8 +754,8 @@ def autocloud_target(steam_root, appid, rel, root_hint=""):
         return by_parent
     base = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
             / "pfx" / "drive_c" / "users")
-    # root 12 = AppData/LocalLow（Unity 常见；实测 Animal Well 命中）
-    root_map = {"12": "AppData/LocalLow", "9": "AppData/Local",
+    # 实测：12 = AppData/LocalLow（Animal Well）、9 = Saved Games（Hades II）
+    root_map = {"12": "AppData/LocalLow", "9": "Saved Games",
                 "8": "AppData/Roaming"}
     sub = root_map.get(str(root_hint), "AppData/LocalLow")
     user = "steamuser"
