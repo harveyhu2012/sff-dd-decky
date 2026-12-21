@@ -1445,6 +1445,62 @@ def _acf_depots_for(steam_root, appids):
     return out
 
 
+def _cloud_current_account(steam_root):
+    """当前登录的 Steam 账号（``userdata`` 下的账号目录名）；判断不出返回空串。
+
+    0.1.31：存档同步页只列 / 只同步当前账号。
+    顺序：``config/loginusers.vdf`` 里 ``MostRecent=1`` 的 SteamID64
+    （减去 76561197960265728 得到账号 ID）→ ``userdata`` 里
+    ``config/localconfig.vdf`` 最近修改的账号。
+    """
+    root = str(steam_root or "")
+    if not root or not os.path.isdir(os.path.join(root, "userdata")):
+        return ""
+    try:
+        from sff_dd import vdf as _vdf
+    except Exception:
+        _vdf = None
+    if _vdf is not None:
+        path = os.path.join(root, "config", "loginusers.vdf")
+        try:
+            data = _vdf.load(path) if os.path.isfile(path) else None
+        except Exception:
+            data = None
+        users = _vdf_child(data, "users")
+        if isinstance(users, dict):
+            for sid, node in users.items():
+                if not isinstance(node, dict):
+                    continue
+                if str(node.get("MostRecent") or "").strip() != "1":
+                    continue
+                try:
+                    sid_int = int(str(sid))
+                except (TypeError, ValueError):
+                    continue
+                if sid_int <= 76561197960265728:
+                    continue
+                acc = str(sid_int - 76561197960265728)
+                if os.path.isdir(os.path.join(root, "userdata", acc)):
+                    return acc
+    # 兜底：userdata 里 localconfig.vdf 最近改动的账号
+    best, best_mtime = "", 0.0
+    try:
+        names = sorted(os.listdir(os.path.join(root, "userdata")))
+    except OSError:
+        return ""
+    for name in names:
+        if not name.isdigit():
+            continue
+        cfg = os.path.join(root, "userdata", name, "config", "localconfig.vdf")
+        try:
+            mtime = os.path.getmtime(cfg)
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best, best_mtime = name, mtime
+    return best
+
+
 def _cloud_owned_map(steam_root, sls_dir, appids):
     """``{appid: bool}``；True = 视作 Steam 真拥有（官方云接管 → 方案 A 自动禁用）。
 
@@ -2510,11 +2566,17 @@ class Plugin:
                     remote_error = str(exc)
                     client = None
 
+            # 0.1.31：只列 / 只同步「当前登录账号」的存档
+            account = _cloud_current_account(steam_root)
+            only_accounts = [account] if account else None
+
             def _build():
                 t0 = time.time()
-                overview = cloud_sync.build_overview(steam_root, client)
+                overview = cloud_sync.build_overview(
+                    steam_root, client, accounts=only_accounts)
                 t1 = time.time()
-                backups = cloud_sync.list_backups(_cloud_backup_dir())
+                backups = cloud_sync.list_backups(
+                    _cloud_backup_dir(), account=account or None)
                 t2 = time.time()
                 # 0.1.29：耗时日志 —— 页面卡顿时能直接从 Decky 日志看瓶颈在哪一段
                 decky.logger.info(
@@ -2559,6 +2621,7 @@ class Plugin:
                 "steamRoot": steam_root,
                 "steamRunning": cloud_sync.steam_running(),
                 "cloudredirect": cloud_sync.cloudredirect_status(),
+                "currentAccount": account,
                 "rows": rows,
                 "localAccounts": overview.get("local_accounts") or [],
                 "remoteAccounts": overview.get("remote_accounts") or [],

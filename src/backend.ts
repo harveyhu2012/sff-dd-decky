@@ -384,6 +384,8 @@ export interface CloudSyncResponse {
   steamRoot?: string;
   steamRunning?: boolean;
   cloudredirect?: CloudRedirectStatus;
+  /** 0.1.31：当前登录的 Steam 账号（页面只列 / 只同步这个账号的存档） */
+  currentAccount?: string;
   rows?: CloudSyncRow[];
   localAccounts?: string[];
   remoteAccounts?: string[];
