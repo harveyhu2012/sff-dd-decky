@@ -967,6 +967,70 @@ class SavedGamesRootTest(unittest.TestCase):
                 manifest["files"]["Hades II/Profile1.sav"]["root"], "9")
 
 
+class InstallDirRootTest(unittest.TestCase):
+    """0.1.33：Auto-Cloud root 1 = 游戏安装目录（实测 Slay the Spire）。"""
+
+    def _seed(self, td):
+        steam = Path(td) / "Steam"
+        common = steam / "steamapps" / "common" / "SlayTheSpire"
+        (common / "preferences").mkdir(parents=True)
+        (common / "saves").mkdir(parents=True)
+        (common / "preferences" / "STSPlayer").write_bytes(b"p" * 49)
+        (common / "saves" / "IRONCLAD.autosave").write_bytes(b"s" * 10112)
+        (steam / "steamapps" / "appmanifest_646570.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"646570"\n'
+            '\t"installdir"\t\t"SlayTheSpire"\n}\n', encoding="utf-8")
+        ud = steam / "userdata" / "1741611280" / "646570"
+        ud.mkdir(parents=True)
+        (ud / "remotecache.vdf").write_text(
+            '"646570"\n{\n'
+            '\t"preferences/STSPlayer"\n\t{\n\t\t"root"\t\t"1"\n'
+            '\t\t"size"\t\t"49"\n\t}\n'
+            '\t"saves/IRONCLAD.autosave"\n\t{\n\t\t"root"\t\t"1"\n'
+            '\t\t"size"\t\t"10112"\n\t}\n'
+            '}\n', encoding="utf-8")
+        return steam, common
+
+    def test_resolve_and_scan_installdir_root1(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, common = self._seed(td)
+            self.assertEqual(cloud_sync.game_installdir(steam, "646570"), common)
+            files = cloud_sync.resolve_local_files(steam, "1741611280", "646570")
+            self.assertIn("preferences/STSPlayer", files)
+            self.assertIn("saves/IRONCLAD.autosave", files)
+            self.assertEqual(files["saves/IRONCLAD.autosave"],
+                             common / "saves" / "IRONCLAD.autosave")
+            saves = cloud_sync.scan_local_saves(steam)
+            self.assertEqual(saves["1741611280"]["646570"]["file_count"], 2)
+
+    def test_autocloud_target_root1_installdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, common = self._seed(td)
+            # 父目录不存在的 rel → 走 root_hint="1" 分支
+            target = cloud_sync.autocloud_target(
+                steam, "646570", "otherdir/NEW.file", "1")
+            self.assertEqual(target, common / "otherdir" / "NEW.file")
+
+    def test_autocloud_target_by_parent_in_installdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, common = self._seed(td)
+            # 没给 root_hint，但 saves/ 已存在 → 走父目录推断
+            target = cloud_sync.autocloud_target(
+                steam, "646570", "saves/NEW2.autosave", "")
+            self.assertEqual(target, common / "saves" / "NEW2.autosave")
+
+    def test_upload_from_installdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam, _common = self._seed(td)
+            dav = FakeDav()
+            client = _make_client(dav)
+            res = cloud_sync.upload_save(client, steam, "1741611280", "646570")
+            self.assertEqual(res["uploaded"], 2)
+            self.assertIn(
+                "/dav/sff-deck/1741611280/646570/preferences/STSPlayer",
+                dav.files)
+
+
 class RemoteAppidsTest(unittest.TestCase):
     def test_list_remote_appids(self):
         dav = FakeDav()

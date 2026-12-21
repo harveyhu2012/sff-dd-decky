@@ -677,12 +677,66 @@ def _autocloud_user_roots(steam_root, appid, include_user=True):
     return roots
 
 
+_INSTALLDIR_CACHE = {}
+# ACF 里的 installdir（"installdir"		"SlayTheSpire"）
+_ACF_INSTALLDIR_RE = re.compile(r'"installdir"\s+"([^"]*)"', re.I)
+
+
+def game_installdir(steam_root, appid):
+    """游戏安装目录 ``<lib>/steamapps/common/<installdir>``；找不到返回 None。
+
+    0.1.33：Auto-Cloud 的 root 1 就落在游戏安装目录里（实测 Slay the Spire 的
+    ``preferences/`` 与 ``saves/`` 都在 ``steamapps/common/SlayTheSpire/`` 下）。
+    """
+    key = (str(steam_root), str(appid))
+    if key in _INSTALLDIR_CACHE:
+        return _INSTALLDIR_CACHE[key]
+    install = None
+    try:
+        from . import libraries as _libraries
+        libs = _libraries.list_libraries(steam_root) or []
+    except Exception:
+        libs = []
+    for lib in libs:
+        steamapps = Path(str(getattr(lib, "path", lib))) / "steamapps"
+        acf = steamapps / "appmanifest_{}.acf".format(str(appid))
+        try:
+            text = acf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = _ACF_INSTALLDIR_RE.search(text)
+        name = m.group(1) if m else ""
+        if not name:
+            continue
+        cand = steamapps / "common" / name
+        try:
+            if cand.is_dir():
+                install = cand
+                break
+        except OSError:
+            continue
+    if len(_INSTALLDIR_CACHE) >= 256:
+        _INSTALLDIR_CACHE.clear()
+    _INSTALLDIR_CACHE[key] = install
+    return install
+
+
+def _autocloud_search_roots(steam_root, appid, include_user=True):
+    """Auto-Cloud 文件可能的根：pfx 里的候选目录 + 游戏安装目录（root 1）。"""
+    roots = list(_autocloud_user_roots(steam_root, appid,
+                                       include_user=include_user))
+    install = game_installdir(steam_root, appid)
+    if install is not None and install not in roots:
+        roots.append(install)
+    return roots
+
+
 def locate_autocloud_file(steam_root, appid, rel):
-    """按相对路径在 Proton 前缀里找 Auto-Cloud 真实文件；找不到返回 None。"""
+    """按相对路径在 Proton 前缀 / 游戏安装目录里找 Auto-Cloud 真实文件；找不到返回 None。"""
     rel = _safe_rel(rel)
     if not rel:
         return None
-    for root in _autocloud_user_roots(steam_root, appid):
+    for root in _autocloud_search_roots(steam_root, appid):
         cand = root / rel
         try:
             if cand.is_file():
@@ -693,15 +747,16 @@ def locate_autocloud_file(steam_root, appid, rel):
 
 
 def locate_autocloud_parent(steam_root, appid, rel):
-    """无 root 提示时（旧版 manifest）：rel 的父目录若已在某个 pfx 候选根下存在，
+    """无 root 提示时（旧版 manifest）：rel 的父目录若已在某个候选根下存在，
     就认为这个 Auto-Cloud 文件的落点在那里（如 pfx 里已有
-    ``.../AppData/LocalLow/<公司>/<游戏>/steam_autocloud.vdf``）。找不到返回 None。
+    ``.../AppData/LocalLow/<公司>/<游戏>/steam_autocloud.vdf``，或安装目录里
+    已有 ``preferences/``）。找不到返回 None。
     """
     rel = _safe_rel(rel)
     if not rel or "/" not in rel:
         return None
     parent_rel = rel.rsplit("/", 1)[0]
-    for root in _autocloud_user_roots(steam_root, appid):
+    for root in _autocloud_search_roots(steam_root, appid):
         try:
             if (root / parent_rel).is_dir():
                 return root / rel
@@ -743,8 +798,9 @@ def _autocloud_marker_files(steam_root, appid):
 def autocloud_target(steam_root, appid, rel, root_hint=""):
     """拉取时 Auto-Cloud 文件的落盘目标。
 
-    顺序：文件已存在 → 用它；rel 的父目录已存在（pfx 里 Auto-Cloud 痕迹）→ 用它；
-    否则按 root 编号映射（12→LocalLow / 9→Saved Games / 8→Roaming）；再兜底 LocalLow。
+    顺序：文件已存在 → 用它；rel 的父目录已存在（Auto-Cloud 痕迹）→ 用它；
+    root 1（安装目录）→ 游戏安装目录；否则按 root 编号映射
+    （12→LocalLow / 9→Saved Games / 8→Roaming）；再兜底 LocalLow。
     """
     existing = locate_autocloud_file(steam_root, appid, rel)
     if existing is not None:
@@ -752,6 +808,10 @@ def autocloud_target(steam_root, appid, rel, root_hint=""):
     by_parent = locate_autocloud_parent(steam_root, appid, rel)
     if by_parent is not None:
         return by_parent
+    if str(root_hint) == "1":
+        install = game_installdir(steam_root, appid)
+        if install is not None:
+            return install / _safe_rel(rel)
     base = (Path(str(steam_root)) / "steamapps" / "compatdata" / str(appid)
             / "pfx" / "drive_c" / "users")
     # 实测：12 = AppData/LocalLow（Animal Well）、9 = Saved Games（Hades II）
