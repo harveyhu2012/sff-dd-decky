@@ -10,6 +10,7 @@
     python -m unittest discover -s tests -v
 """
 
+import asyncio
 import sys
 import tempfile
 import time
@@ -340,6 +341,78 @@ class WatchdogPendingUploadTest(_Base):
         self.assertEqual(calls, [("acc", "3110760")])
         st = main._load_cloud_state()
         self.assertNotIn("pending_upload", st)
+
+
+class CloudOverviewCacheTest(_Base):
+    """0.1.49：get_cloud_sync 总览缓存 60 秒（反复打开页面不重复打 WebDAV）。"""
+
+    CONF = {"url": "https://dav.example.com", "username": "u",
+            "auto_sync": True}
+
+    def setUp(self):
+        super().setUp()
+        main._CLOUD_OVERVIEW_CACHE.clear()
+
+    def tearDown(self):
+        main._CLOUD_OVERVIEW_CACHE.clear()
+        super().tearDown()
+
+    def _run_once(self, overview, calls):
+        def fake_build(*a, **k):
+            calls.append("build")
+            return overview
+
+        fake_cs = types.SimpleNamespace(
+            build_overview=fake_build,
+            list_backups=lambda *a, **k: [],
+            missing_override_appids=lambda root: [],
+            refresh_ufs_root_addpaths=lambda a: {},
+            steam_running=lambda: False,
+            cloudredirect_status=lambda: {"enabled": False},
+        )
+        with mock.patch.object(main, "_ensure_engine", return_value=True), \
+                mock.patch.object(main, "cloud_sync", fake_cs), \
+                mock.patch.object(main, "_cloud_conf", return_value=self.CONF), \
+                mock.patch.object(main, "detect_steam_root", return_value="/steam"), \
+                mock.patch.object(main, "detect_sls_dir", return_value="/sls"), \
+                mock.patch.object(main, "_cloud_current_account",
+                                  return_value="1741611280"), \
+                mock.patch.object(main, "_cloud_client", return_value=object()), \
+                mock.patch.object(main, "_cloud_owned_map", return_value={}), \
+                mock.patch.object(main, "_cloud_force_appids",
+                                  return_value=set()), \
+                mock.patch.object(main, "_cloud_running_games",
+                                  return_value=set()), \
+                mock.patch.object(main, "_load_cloud_state", return_value={}):
+            return asyncio.run(main.Plugin().get_cloud_sync())
+
+    def test_second_call_reuses_cache(self):
+        calls = []
+        ov = {"rows": [], "local_accounts": [], "remote_accounts": [],
+              "remote_error": ""}
+        r1 = self._run_once(ov, calls)
+        r2 = self._run_once(ov, calls)
+        self.assertTrue(r1.get("ok"))
+        self.assertTrue(r2.get("ok"))
+        self.assertEqual(len(calls), 1)
+
+    def test_remote_error_not_cached(self):
+        """有 remote_error（如 503）不缓存 → 下次打开会重试，红框不会卡 60 秒。"""
+        calls = []
+        ov = {"rows": [], "local_accounts": [], "remote_accounts": [],
+              "remote_error": "WebDAV GET x 失败：HTTP 503"}
+        self._run_once(ov, calls)
+        self._run_once(ov, calls)
+        self.assertEqual(len(calls), 2)
+
+    def test_cache_cleared_after_note_last(self):
+        calls = []
+        ov = {"rows": [], "local_accounts": [], "remote_accounts": [],
+              "remote_error": ""}
+        self._run_once(ov, calls)
+        main._cloud_note_last("1741611280", "620", "upload")
+        self._run_once(ov, calls)
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

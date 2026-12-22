@@ -79,7 +79,12 @@ _SHA_CACHE = {}
 _SHA_CACHE_LOCK = threading.Lock()
 _SHA_CACHE_MAX = 4096
 # 并发取远端摘要的线程数（别太多：坚果云对高频请求有限速）
-_REMOTE_FETCH_WORKERS = 6
+# 0.1.49：6 → 2 —— 实测并发 6 抓 12 个 manifest 时个别请求被坚果云 nginx 返回 503，
+# 打开页面顶部就顶一条「远端：…503…」红框。
+_REMOTE_FETCH_WORKERS = 2
+# 0.1.49：限流/临时故障（429/5xx）自动退避重试（首次 + 2 次重试）
+_RETRY_STATUS = (429, 500, 502, 503, 504)
+_RETRY_BACKOFF = (0.8, 2.0)
 
 
 # --------------------------------------------------------------------------
@@ -235,6 +240,20 @@ def _short_url(url):
         return url
 
 
+def _error_snippet(body, limit=120):
+    """0.1.49：把错误响应体压成单行短文本（去 HTML 标签 / 多余空白 / 限长）。
+
+    坚果云 503 会回一整页 nginx HTML，直接塞进界面红框太长、也没信息量。
+    """
+    try:
+        text = (body or b"")[:2000].decode("utf-8", "replace")
+    except Exception:
+        return ""
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
 class WebDavClient(object):
     """最小可用 WebDAV 客户端（只做我们需要的 6 个动作）。
 
@@ -298,35 +317,54 @@ class WebDavClient(object):
                  allowed=(200, 201, 204, 207, 404, 405)):
         req_headers = self._auth_headers()
         req_headers.update(headers or {})
-        req = urllib.request.Request(str(url), data=data, headers=req_headers,
-                                     method=method)
         ctx = None
         if url.lower().startswith("https://") and self.allow_insecure_tls and ssl:
             try:
                 ctx = ssl._create_unverified_context()
             except Exception:
                 ctx = None
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:
-                body = resp.read()
-                return resp.status, dict(resp.headers.items()), body
-        except urllib.error.HTTPError as exc:
-            body = b""
+        attempt = 0
+        while True:
+            req = urllib.request.Request(str(url), data=data,
+                                         headers=req_headers, method=method)
             try:
-                body = exc.read()
-            except Exception:
-                pass
-            if exc.code in allowed:
-                return exc.code, dict((exc.headers or {}).items()), body
-            snippet = body[:200].decode("utf-8", "replace").strip()
-            raise WebDavError(
-                "WebDAV {} {} 失败：HTTP {}{}".format(
-                    method, _short_url(url), exc.code,
-                    ("\n" + snippet) if snippet else ""),
-                status=exc.code)
-        except (urllib.error.URLError, socket.timeout, OSError) as exc:
-            raise WebDavError("WebDAV {} {} 连接失败：{}".format(
-                method, _short_url(url), exc))
+                with urllib.request.urlopen(req, timeout=self.timeout,
+                                            context=ctx) as resp:
+                    body = resp.read()
+                    return resp.status, dict(resp.headers.items()), body
+            except urllib.error.HTTPError as exc:
+                body = b""
+                try:
+                    body = exc.read()
+                except Exception:
+                    pass
+                if exc.code in allowed:
+                    return exc.code, dict((exc.headers or {}).items()), body
+                # 0.1.49：429/5xx（坚果云限流/临时故障）→ 退避重试，别把 503 直接丢给界面
+                if exc.code in _RETRY_STATUS and attempt < len(_RETRY_BACKOFF):
+                    wait = _RETRY_BACKOFF[attempt]
+                    ra = None
+                    try:
+                        ra = (exc.headers or {}).get("Retry-After")
+                    except Exception:
+                        ra = None
+                    if ra:
+                        try:
+                            wait = min(6.0, max(0.2, float(str(ra).strip())))
+                        except (TypeError, ValueError):
+                            pass
+                    attempt += 1
+                    time.sleep(wait)
+                    continue
+                snippet = _error_snippet(body)
+                raise WebDavError(
+                    "WebDAV {} {} 失败：HTTP {}{}".format(
+                        method, _short_url(url), exc.code,
+                        ("\n" + snippet) if snippet else ""),
+                    status=exc.code)
+            except (urllib.error.URLError, socket.timeout, OSError) as exc:
+                raise WebDavError("WebDAV {} {} 连接失败：{}".format(
+                    method, _short_url(url), exc))
 
     # ---- 目录 ----
 

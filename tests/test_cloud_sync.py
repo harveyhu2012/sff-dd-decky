@@ -16,6 +16,7 @@
 """
 
 import http.server
+import io
 import json
 import os
 import sys
@@ -23,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from unittest import mock
@@ -219,6 +221,90 @@ class WebDavClientTest(unittest.TestCase):
         # 第二次就不该再创建
         info2 = client.test_connection()
         self.assertFalse(info2["prefix_created"])
+
+
+class WebDavRetryTest(unittest.TestCase):
+    """0.1.49：坚果云 429/503 限流 → 自动退避重试（最多 2 次），不把红框丢给用户。"""
+
+    class _Resp(object):
+        status = 200
+        headers = {"Content-Type": "application/xml"}
+
+        def read(self):
+            return b"<ok/>"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _client(self):
+        return cloud_sync.WebDavClient("https://dav.example.com", "u", "p",
+                                       key_prefix="sff-deck")
+
+    def test_retry_on_503_then_success(self):
+        client = self._client()
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            calls.append(req.full_url)
+            if len(calls) <= 2:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable",
+                    {"Retry-After": "0"}, io.BytesIO(
+                        b"<html><body><h1>503 Service Temporarily "
+                        b"Unavailable</h1></body></html>"))
+            return self._Resp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                mock.patch("time.sleep") as slept:
+            status, _h, body = client._request(
+                "GET", "https://dav.example.com/x")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"<ok/>")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(slept.call_count, 2)
+
+    def test_retry_on_429_then_success(self):
+        client = self._client()
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 429, "Too Many Requests", {},
+                    io.BytesIO(b"slow down"))
+            return self._Resp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                mock.patch("time.sleep"):
+            status, _h, _b = client._request(
+                "GET", "https://dav.example.com/x")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 2)
+
+    def test_no_retry_on_403_and_message_cleaned(self):
+        client = self._client()
+        calls = []
+
+        def fake_urlopen(req, timeout=None, context=None):
+            calls.append(req.full_url)
+            raise urllib.error.HTTPError(
+                req.full_url, 403, "Forbidden", {},
+                io.BytesIO(b"<html><body>quota <b>exceeded</b></body></html>"))
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                mock.patch("time.sleep") as slept:
+            with self.assertRaises(cloud_sync.WebDavError) as cm:
+                client._request("GET", "https://dav.example.com/x")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(slept.call_count, 0)
+        msg = cm.exception.message
+        self.assertIn("HTTP 403", msg)
+        self.assertNotIn("<html>", msg)
+        self.assertIn("quota exceeded", msg)
 
 
 # --------------------------------------------------------------------------

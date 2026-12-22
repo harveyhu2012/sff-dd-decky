@@ -1359,6 +1359,11 @@ def _cloud_client():
 _CLOUD_LOCK = threading.Lock()
 _CLOUD_TICK_SECONDS = 15          # 0.1.48：watchdog 轮询周期（10→15 秒；退出检测最晚迟 15 秒）
 _CLOUD_PULL_SCAN_SECONDS = 900    # 自动拉取扫描周期（15 分钟；坚果云有月度请求限额）
+# 0.1.49：总览结果缓存 60 秒 —— 反复打开「存档同步」页/切 tab 回来不重复打 WebDAV
+# （坚果云并发/高频会 503 限流，页面顶部就出红框）。有 remote_error 时不缓存；
+# 上传/拉取（_cloud_note_last）与恢复备份后清空。
+_CLOUD_OVERVIEW_CACHE = {}
+_CLOUD_OVERVIEW_TTL = 60.0
 _CLOUD_WATCHDOG_STOP = threading.Event()
 _CLOUD_WATCHDOG_THREAD = None
 
@@ -1478,6 +1483,8 @@ def _cloud_note_last(account, appid, op):
         last[key] = info
         state["last"] = last
         _save_cloud_state(state)
+    # 0.1.49：存档状态变了 → 总览缓存作废
+    _CLOUD_OVERVIEW_CACHE.clear()
 
 
 def _vdf_child(node, name):
@@ -3117,6 +3124,13 @@ class Plugin:
 
             def _build():
                 t0 = time.time()
+                cache_key = (steam_root, account or "", url,
+                             str(conf.get("username") or ""))
+                cached = _CLOUD_OVERVIEW_CACHE.get(cache_key)
+                if cached is not None and (t0 - cached[0]) < _CLOUD_OVERVIEW_TTL:
+                    decky.logger.info("[云同步] 总览命中缓存（%.0f 秒内不重复请求远端）",
+                                      _CLOUD_OVERVIEW_TTL)
+                    return cached[1], cached[2]
                 overview = cloud_sync.build_overview(
                     steam_root, client, accounts=only_accounts)
                 t1 = time.time()
@@ -3127,7 +3141,14 @@ class Plugin:
                 decky.logger.info(
                     "[云同步] 总览耗时 %.2fs（%d 行）/ 备份耗时 %.2fs（%d 条）",
                     t1 - t0, len(overview.get("rows") or []), t2 - t1, len(backups))
-                return overview, backups[:50]
+                result = (overview, backups[:50])
+                # 0.1.49：没有远端错误才缓存（有 remote_error 不缓存 → 红框不会卡 60 秒）
+                if not overview.get("remote_error"):
+                    _CLOUD_OVERVIEW_CACHE[cache_key] = (t0, result[0], result[1])
+                    if len(_CLOUD_OVERVIEW_CACHE) > 8:
+                        for old in list(_CLOUD_OVERVIEW_CACHE)[:-8]:
+                            _CLOUD_OVERVIEW_CACHE.pop(old, None)
+                return result
 
             overview, backups = await asyncio.to_thread(_build)
             if overview.get("remote_error"):
@@ -3355,6 +3376,7 @@ class Plugin:
             if steam_running:
                 out["warning"] = ("Steam 正在运行：恢复的文件可能被后续写入覆盖，"
                                   "建议重启 Steam 后再进该游戏")
+            _CLOUD_OVERVIEW_CACHE.clear()      # 0.1.49：恢复后总览缓存作废
             return out
         except cloud_sync.WebDavError as exc:
             return {"ok": False, "code": "backup_error", "message": exc.message}
