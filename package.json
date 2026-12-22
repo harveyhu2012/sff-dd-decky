@@ -1,6 +1,6 @@
 {
   "name": "sff-dd-decky",
-  "version": "0.1.38",
+  "version": "0.1.39",
   "description": "DroidDeck game acquisition and library management via sff_dd engine, in a Decky shell.",
   "type": "module",
   "scripts": {

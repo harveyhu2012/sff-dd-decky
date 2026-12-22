@@ -59,8 +59,13 @@ def _get_text(url, timeout=_HTTP_TIMEOUT, limit=MAX_LUA_BYTES):
     return raw.decode("utf-8", "replace")
 
 
-def validate_lua(appid, text):
-    """解析并校验 lua，返回 :func:`lua_parse.parse_lua` 的结果；不合法抛 ValueError。"""
+def validate_lua(appid, text, require_gid=True):
+    """解析并校验 lua，返回 :func:`lua_parse.parse_lua` 的结果；不合法抛 ValueError。
+
+    :param require_gid: 默认 True（0.1.36：AppInfo 缺 depots 时需要 lua 的 gid）。
+        0.1.39 起 AppInfo 有 depots、只缺 depot key 的场景传 False
+        —— 此时只要 lua 里带 depot key 就够（不要求 setManifestid）。
+    """
     appid = str(appid)
     if not text or "addappid" not in text.lower():
         raise ValueError("不是 lua 文本")
@@ -69,17 +74,20 @@ def validate_lua(appid, text):
     got = str(parsed.get("appid") or "")
     if got != appid:
         raise ValueError("lua 主 appid={!r} 与请求 {} 不一致".format(got, appid))
-    if not (parsed.get("gids") or {}):
-        raise ValueError("lua 没有 setManifestid（缺 gid）")
+    if require_gid:
+        if not (parsed.get("gids") or {}):
+            raise ValueError("lua 没有 setManifestid（缺 gid）")
+    elif not (parsed.get("gids") or {}) and not (parsed.get("keys") or {}):
+        raise ValueError("lua 既没有 setManifestid 也没有 depot key")
     return parsed
 
 
-def _fetch_maniluahub(appid):
+def _fetch_maniluahub(appid, require_gid=True):
     text = _get_text(MANILUAHUB_LUA_URL.format(appid=appid))
-    return validate_lua(appid, text), text
+    return validate_lua(appid, text, require_gid=require_gid), text
 
 
-def _fetch_trionine(appid):
+def _fetch_trionine(appid, require_gid=True):
     raw = cdn.get(TRIONINE_INDEX_URL, timeout=_INDEX_TIMEOUT,
                   headers=cdn.BROWSER_UA)
     index = json.loads(raw.decode("utf-8", "replace"))
@@ -94,7 +102,7 @@ def _fetch_trionine(appid):
         raise ValueError("lua-map 目录非法：{!r}".format(folder))
     url = TRIONINE_LUA_BASE + folder + "/" + str(appid) + ".lua"
     text = _get_text(url)
-    return validate_lua(appid, text), text
+    return validate_lua(appid, text, require_gid=require_gid), text
 
 
 SOURCES = (
@@ -103,9 +111,11 @@ SOURCES = (
 )
 
 
-def fetch_lua(appid, progress=None):
+def fetch_lua(appid, progress=None, require_gid=True):
     """按顺序试所有 lua 源，返回第一个校验通过的结果。
 
+    :param require_gid: 透传给 :func:`validate_lua`；``False`` 时接受只带
+        depot key、没有 setManifestid 的 lua（0.1.39 缺 key 场景）。
     返回 ``{"source", "appid", "text", "keys", "gids", "tokens"}``；
     全部失败返回 ``None``（不抛异常）。
     """
@@ -113,7 +123,7 @@ def fetch_lua(appid, progress=None):
     errors = []
     for name, fetcher in SOURCES:
         try:
-            parsed, text = fetcher(appid)
+            parsed, text = fetcher(appid, require_gid=require_gid)
             _emit(progress, "[lua] 自动来源 {}：{} 个 depot/gid".format(
                 name, len(parsed.get("gids") or {})))
             return {

@@ -469,7 +469,8 @@ class AutoLuaFillTest(unittest.TestCase):
                 mock.patch.object(main, "appinfo", fake_appinfo), \
                 mock.patch.object(main, "lua_sources",
                                   types.SimpleNamespace(
-                                      fetch_lua=lambda _a, progress=None: got)), \
+                                      fetch_lua=lambda _a, progress=None,
+                                      require_gid=True: got)), \
                 mock.patch.object(main, "install_work_dir",
                                   return_value=self._td.name), \
                 mock.patch.object(main, "load_settings", return_value={}), \
@@ -500,10 +501,10 @@ class AutoLuaFillTest(unittest.TestCase):
         self.assertTrue(any("没有可用 lua" in ln for ln in job.logs))
 
     def test_without_public_only_appinfo_no_autofill(self):
-        """AppInfo 有 depots 时不做自动 lua（普通游戏不增加网络请求）。"""
+        """AppInfo 有 depots 且 key 池 key 齐全 → 不做自动 lua（普通游戏不增加网络请求）。"""
         called = {"n": 0}
 
-        def fake_fetch(_a, progress=None):
+        def fake_fetch(_a, progress=None, **kw):
             called["n"] += 1
             return None
 
@@ -518,8 +519,11 @@ class AutoLuaFillTest(unittest.TestCase):
         fake_appinfo = types.SimpleNamespace(
             fetch_info=lambda _a: _FAKE_APPS["1234560"],
             plan_depots=engine_appinfo.plan_depots)
+        fake_depotkeys = types.SimpleNamespace(
+            get_keys=lambda ids: {str(i): "aa" * 32 for i in ids})
         with mock.patch.object(main, "pipeline", FakePipeline), \
                 mock.patch.object(main, "appinfo", fake_appinfo), \
+                mock.patch.object(main, "depotkeys", fake_depotkeys), \
                 mock.patch.object(main, "lua_sources",
                                   types.SimpleNamespace(fetch_lua=fake_fetch)), \
                 mock.patch.object(main, "install_work_dir",
@@ -528,6 +532,47 @@ class AutoLuaFillTest(unittest.TestCase):
                 mock.patch.object(main, "resolve_workers", return_value=12):
             main._run_install_job(_FakeJob("1234560"), "1234560")
         self.assertEqual(called["n"], 0)
+
+    def test_auto_fill_when_depots_lack_key(self):
+        """0.1.39：AppInfo 有 depots 但 key 池查不到 key → 也自动去 lua 源补（不要求 gid）。"""
+        calls = {}
+        called = {"n": 0, "require_gid": None}
+        got = {
+            "source": "maniluahub", "appid": "1234560", "text": "...",
+            "tokens": {}, "keys": {"1234561": KEY_A}, "gids": {},
+        }
+
+        def fake_fetch(_a, progress=None, require_gid=True):
+            called["n"] += 1
+            called["require_gid"] = require_gid
+            return got
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls["kwargs"] = kwargs
+                return {"install": None, "download": {}}
+
+        fake_appinfo = types.SimpleNamespace(
+            fetch_info=lambda _a: _FAKE_APPS["1234560"],
+            plan_depots=engine_appinfo.plan_depots)
+        fake_depotkeys = types.SimpleNamespace(get_keys=lambda ids: {})
+        job = _FakeJob("1234560")
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "appinfo", fake_appinfo), \
+                mock.patch.object(main, "depotkeys", fake_depotkeys), \
+                mock.patch.object(main, "lua_sources",
+                                  types.SimpleNamespace(fetch_lua=fake_fetch)), \
+                mock.patch.object(main, "install_work_dir",
+                                  return_value=self._td.name), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            main._run_install_job(job, "1234560")
+        self.assertEqual(called["n"], 1)
+        self.assertFalse(called["require_gid"])
+        self.assertEqual(
+            calls["kwargs"]["lua_overrides"]["keys"]["1234561"], KEY_A)
+        self.assertTrue(any("补 key" in ln for ln in job.logs))
 
 
 class LuaLocalManifestTest(unittest.TestCase):
@@ -736,8 +781,8 @@ class WorkDirPruneTest(unittest.TestCase):
             with mock.patch.object(main, "pipeline", BoomPipeline), \
                     mock.patch.object(main, "load_settings", return_value={}), \
                     mock.patch.object(main, "resolve_workers", return_value=4), \
-                    mock.patch.object(main, "_appinfo_needs_lua",
-                                      return_value=False), \
+                    mock.patch.object(main, "_appinfo_lua_gap",
+                                      return_value=""), \
                     mock.patch.object(main, "install_work_dir",
                                       side_effect=lambda a: str(work / str(a))):
                 with self.assertRaises(RuntimeError):
@@ -760,8 +805,8 @@ class WorkDirPruneTest(unittest.TestCase):
             with mock.patch.object(main, "pipeline", HalfPipeline), \
                     mock.patch.object(main, "load_settings", return_value={}), \
                     mock.patch.object(main, "resolve_workers", return_value=4), \
-                    mock.patch.object(main, "_appinfo_needs_lua",
-                                      return_value=False), \
+                    mock.patch.object(main, "_appinfo_lua_gap",
+                                      return_value=""), \
                     mock.patch.object(main, "install_work_dir",
                                       side_effect=lambda a: str(work / str(a))):
                 with self.assertRaises(RuntimeError):

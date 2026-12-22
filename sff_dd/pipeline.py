@@ -382,6 +382,16 @@ def run(appid, work_dir, steam_root=None, sls_dir=None, lib_index=None,
         _emit(progress, "[警告] 以下 depot 缺 key 已跳过，安装后该部分内容缺失："
                         + ", ".join(skipped))
         _drop_skipped_depots(plan, stage_dir, skipped)
+        # 0.1.39：全部 depot 都因缺 key 被跳过 → 下载阶段什么都没下，
+        # 继续落盘只会得到「找不到源目录 out」这种误导性报错
+        if not (plan.get("depots") or {}):
+            message = (
+                "所有 depot 缺 depot key：{}\n"
+                "key 池里没有这些 key，无法下载。可尝试：设置页「刷新 key 池」"
+                " / 手动导入该游戏的 lua / 等社区收录".format(
+                    ", ".join(sorted(skipped))))
+            _emit(progress, "[错误] " + message)
+            raise RuntimeError(message)
     if failed:
         parts = []
         for depot_id in failed:

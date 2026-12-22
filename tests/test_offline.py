@@ -2415,6 +2415,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(called), 1)
         self.assertTrue(called[0].endswith("2_2.manifest"))
 
+    def test_all_depots_missing_key_raises_clear_error(self):
+        """0.1.39：全部 depot 缺 key → 直接报「所有 depot 缺 depot key」。
+
+        以前会继续走到落盘阶段，报「找不到源目录 out」，完全看不出是缺 key。
+        """
+        plan = {"appid": "4818880", "name": "NewGame", "installdir": "NewGame",
+                "buildid": "1", "shared": {},
+                "depots": {"4818881": {"gid": "1", "manifest": "m1.manifest",
+                                       "key": ""}}}
+        events = []
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "4818880"
+            (work / "stage").mkdir(parents=True)
+            with mock.patch.object(pipeline, "prepare_stage",
+                                   return_value=plan), \
+                    mock.patch.object(pipeline.cdn, "pick_fastest_host",
+                                      return_value=""), \
+                    mock.patch.object(pipeline.installer, "install",
+                                      side_effect=AssertionError("不应进入落盘")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    pipeline.run("4818880", work, progress=events.append)
+        self.assertIn("所有 depot 缺 depot key", str(ctx.exception))
+        self.assertIn("4818881", str(ctx.exception))
+        self.assertTrue(
+            any("所有 depot 缺 depot key" in str(e) for e in events))
+
     def test_drop_skipped_depots_rewrites_depots_json(self):
         """缺 key 被跳过的 depot 要从 plan + depots.json 剔除（否则会进 ACF）。"""
         plan = {"appid": "1145360", "name": "Hades", "installdir": "Hades",

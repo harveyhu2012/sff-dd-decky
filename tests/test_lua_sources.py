@@ -43,6 +43,18 @@ class ValidateLuaTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lua_sources.validate_lua("2786680", "<html>Just a moment...</html>")
 
+    def test_require_gid_false_accepts_key_only(self):
+        """0.1.39：AppInfo 有 depots 只缺 key 时，只有 key 没有 gid 的 lua 也能用。"""
+        text = 'addappid(2786680)\naddappid(2786681,0,"%s")\n' % KEY
+        parsed = lua_sources.validate_lua("2786680", text, require_gid=False)
+        self.assertEqual(parsed["keys"], {"2786681": KEY})
+        self.assertEqual(parsed["gids"], {})
+
+    def test_require_gid_false_needs_some_key(self):
+        text = "addappid(2786680)\n"
+        with self.assertRaises(ValueError):
+            lua_sources.validate_lua("2786680", text, require_gid=False)
+
 
 class FetchLuaTest(unittest.TestCase):
     def test_maniluahub_ok(self):
@@ -102,3 +114,19 @@ class FetchLuaTest(unittest.TestCase):
         self.assertEqual(got["source"], "trionine")
         self.assertEqual(got["gids"], {"2786681": GID})
         self.assertTrue(any("maniluahub" in c for c in calls))
+
+    def test_key_only_lua_accepted_when_gid_not_required(self):
+        """0.1.39：require_gid=False 时，无 setManifestid 的 key-only lua 被接受。"""
+        nokey_lua = ('addappid(2786680)\naddappid(2786681,0,"%s")\n'
+                     % KEY).encode("utf-8")
+
+        def fake_get(url, timeout=60, headers=None):
+            if "maniluahub.com" in url:
+                return nokey_lua
+            raise AssertionError(url)
+
+        with mock.patch.object(lua_sources.cdn, "get", side_effect=fake_get):
+            got = lua_sources.fetch_lua("2786680", require_gid=False)
+        self.assertEqual(got["source"], "maniluahub")
+        self.assertEqual(got["keys"], {"2786681": KEY})
+        self.assertEqual(got["gids"], {})

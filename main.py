@@ -1857,19 +1857,43 @@ def _start_cloud_watchdog():
     _CLOUD_WATCHDOG_THREAD.start()
 
 
-def _appinfo_needs_lua(appid):
-    """AppInfo 是否缺 depots（Valve 只给 public_only）→ 需要 lua 的 gid 兜底。"""
+def _appinfo_lua_gap(appid):
+    """AppInfo 缺 lua 兜底的原因：``"depots"`` / ``"keys"`` / ``""``（不需要）。
+
+    * ``"depots"``：Valve 只给 public_only（``depots`` 空，0.1.35/0.1.36 场景）；
+    * ``"keys"``  ：depots 齐，但 depot key 在 key 池里查不到（0.1.39 新游戏，如 4818880）；
+    * ``""``      ：depots 与 key 都齐，不需要 lua。
+    """
     try:
         app = appinfo.fetch_info(appid)
         plan = appinfo.plan_depots(appid, app)
-        return not (plan.get("depots") or {})
+        depots = plan.get("depots") or {}
+        if not depots:
+            return "depots"
+        try:
+            known = depotkeys.get_keys(list(depots.keys()))
+        except AttributeError:
+            known = {}
+            for depot_id in depots:
+                try:
+                    known[str(depot_id)] = depotkeys.get_key(str(depot_id))
+                except Exception:
+                    pass
+        if any(not (known.get(str(depot_id)) or "") for depot_id in depots):
+            return "keys"
+        return ""
     except Exception as exc:
         try:
-            decky.logger.info("[安装 %s] 判断 AppInfo 是否缺 depots 失败：%s",
+            decky.logger.info("[安装 %s] 判断 AppInfo 缺 depots/key 失败：%s",
                               appid, exc)
         except Exception:
             pass
-        return False
+        return ""
+
+
+def _appinfo_needs_lua(appid):
+    """AppInfo 是否需要 lua 兜底（缺 depots，或缺 depot key）。"""
+    return bool(_appinfo_lua_gap(appid))
 
 
 def _run_install_job(job, appid):
@@ -1904,23 +1928,36 @@ def _run_install_job(job, appid):
     except Exception:
         overrides = None
     # 0.1.36：AppInfo 只有 public_only（depots 空）且没有 lua gid 时，
-    # 自动按 appid 去社区 lua 源找 lua（maniluahub / trionine）并合并进 userkeys
-    if not ((overrides or {}).get("gids") or {}):
+    # 自动按 appid 去社区 lua 源找 lua（maniluahub / trionine）并合并进 userkeys；
+    # 0.1.39：AppInfo 有 depots 但 key 池查不到 key（新游戏，如 4818880）时
+    # 同样自动补 lua（此时 lua 只需带 depot key，不要求 setManifestid）。
+    try:
+        gap = _appinfo_lua_gap(appid)
+    except Exception:
+        gap = ""
+    need_lua = ((gap == "depots" and not ((overrides or {}).get("gids") or {}))
+                or gap == "keys")
+    if need_lua:
         try:
-            if _appinfo_needs_lua(appid):
-                got = lua_sources.fetch_lua(appid)
-                if got:
-                    _added, _updated, _saved = merge_user_keys(
-                        got["keys"], appid, got["gids"])
+            got = lua_sources.fetch_lua(appid, require_gid=(gap == "depots"))
+            if got:
+                _added, _updated, _saved = merge_user_keys(
+                    got["keys"], appid, got["gids"])
+                if got.get("gids"):
                     job.log("[lua] 自动获取 lua（来源 {}）：depot {} / gid {}".format(
                         got["source"], ", ".join(sorted(got["gids"])),
                         ", ".join(got["gids"].values())))
-                    decky.logger.info(
-                        "[安装 %s] 自动 lua：source=%s gids=%s saved=%s",
-                        appid, got["source"], got["gids"], _saved)
-                    overrides = lua_overrides_for(appid)
                 else:
-                    job.log("[lua] AppInfo 为 public_only，但所有 lua 源都没有可用 lua")
+                    job.log("[lua] 自动获取 lua（来源 {}）：depot {}（补 key）".format(
+                        got["source"], ", ".join(sorted(got.get("keys") or {}))))
+                decky.logger.info(
+                    "[安装 %s] 自动 lua：source=%s keys=%d gids=%s saved=%s",
+                    appid, got["source"], len(got.get("keys") or {}),
+                    got["gids"], _saved)
+                overrides = lua_overrides_for(appid)
+            else:
+                job.log("[lua] 需要 lua 兜底（AppInfo 缺 depots 或缺 depot key），"
+                        "但所有 lua 源都没有可用 lua")
         except Exception as exc:
             decky.logger.warning("[安装 %s] 自动 lua 失败：%s", appid, exc)
             job.log("[lua] 自动获取失败：{}".format(exc))
