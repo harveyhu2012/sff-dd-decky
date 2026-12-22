@@ -85,10 +85,14 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
     :param lua_overrides: 可选，来自 lua 脚本的覆盖：
         ``{"keys": {depot_id: key}, "gids": {depot_id: gid}}``。
         * ``keys`` 覆盖内置 key 池（新游缺 key 靠它）；
-        * ``gids`` **只对 AppInfo 规划里已有的 depot** 覆盖 gid（固定版本）。
-          不在本 app AppInfo 里的 depot（例如 DLC 的 depot）**不并入** ——
-          Steam 认为它们不属于本 app（hasdepotsindlc），写进父游戏 ACF 会被
-          移除并触发「Update Required」；DLC 应按 DLC AppID 单独安装。
+        * ``gids`` 对 AppInfo 规划里已有的 depot 覆盖 gid（固定版本）。
+        * **0.1.35 起**：AppInfo 的 ``depots`` 为空（Valve 只给 ``public_only``，
+          如 2786680）时，用 ``gids`` 的 depot_id/gid **构造** depot 计划兜底
+          （没有 gid 无法定版本，所以仅有 ``keys`` 不够）。
+        * AppInfo 有 depots 时，不在本 app AppInfo 里的 depot（例如 DLC 的
+          depot）**不并入** —— Steam 认为它们不属于本 app（hasdepotsindlc），
+          写进父游戏 ACF 会被移除并触发「Update Required」；DLC 应按 DLC
+          AppID 单独安装。
     :param steam_root: 可选，用于在 Steam 三处 depotcache 里复用
         已存在的 ``<depot>_<gid>.manifest``（免联网）。
     :param installdir_fallback: AppInfo 缺 ``installdir``（DLC 常见）时的
@@ -122,7 +126,20 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
         _emit(progress, "[警告] AppInfo 缺 installdir，改用目录名：{}".format(fallback))
 
     depots = plan["depots"]
-    # 说明：这里不再把 lua 里「不在本 app AppInfo」的 depot 补进 plan。
+    # 0.1.35：AppInfo 只有 public_only（depots 为空）时，允许用 lua 的 gid 兜底
+    # 构造 depot 计划（社区 lua 的 addappid(depot,key) + setManifestid(depot,gid)）。
+    # 光有 key 定不了版本，所以只有 override_gids 非空才兜底。
+    if not depots and override_gids:
+        for depot_id, gid in override_gids.items():
+            depots[depot_id] = {
+                "gid": gid,
+                "branch": "public",
+                "os": "",
+                "size": None,
+            }
+        _emit(progress, "[lua] AppInfo 无 depots，使用 lua 提供的 {} 个 depot（{}）".format(
+            len(override_gids), ", ".join(sorted(override_gids))))
+    # 说明：AppInfo 有 depots 时，不把 lua 里「不在本 app AppInfo」的 depot 补进 plan。
     # 那些是 DLC/其它 app 的 depot（hasdepotsindlc），混进父游戏 ACF 会被
     # Steam 移除（config changed : removed depots ...）并置 Update Required。
     for depot_id in override_gids:
@@ -131,6 +148,10 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
                             "DLC 请按 DLC AppID 单独安装）".format(depot_id, appid))
 
     if not depots:
+        if override_keys:
+            raise RuntimeError(
+                "没有可下载的 windows depot：AppInfo 只有 public_only，"
+                "且 lua 只有 depot key、缺 gid（setManifestid）")
         raise RuntimeError("没有可下载的 windows depot（检查 AppInfo / oslist）")
 
     try:

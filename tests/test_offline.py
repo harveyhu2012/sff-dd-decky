@@ -1774,6 +1774,64 @@ class PrepareStageOverrideTest(unittest.TestCase):
             self.assertTrue((stage / "504231_111.manifest").is_file())
 
 
+class LuaOnlyDepotPlanTest(unittest.TestCase):
+    """0.1.35：AppInfo 只有 public_only（depots 为空）时，用 lua 的 gid 构造 depot 计划。"""
+
+    APPID = "2786680"
+    DEPOT = "2786681"
+    GID = "6432693176925973402"
+    KEY = "aa" * 32
+
+    def _empty_app(self):
+        """模拟 Valve 只给 public_only：common 有名字，config/depots 都是 None。"""
+        return {"common": {"name": "Diag"}, "config": None, "depots": None}
+
+    def _prepare(self, overrides, tmpdir):
+        stage = Path(tmpdir) / "stage"
+
+        def fake_fetch(depot_id, gid, local_dirs=None, progress=None):
+            return _make_manifest_full(int(depot_id), int(gid), 1024), "test"
+
+        with mock.patch.object(pipeline.appinfo, "fetch_info",
+                               return_value=self._empty_app()), \
+                mock.patch.object(pipeline.depotkeys, "get_keys", return_value={}), \
+                mock.patch.object(pipeline.manifest_sources, "fetch_manifest_bytes",
+                                  side_effect=fake_fetch), \
+                mock.patch.object(pipeline, "_dedup_contained_depots"):
+            plan = pipeline.prepare_stage(
+                self.APPID, stage, lua_overrides=overrides)
+        return plan, stage
+
+    def test_public_only_appinfo_uses_lua_gid(self):
+        """AppInfo depots=null + lua 的 depot+gid -> 能生成计划并写 manifest。"""
+        with tempfile.TemporaryDirectory() as td:
+            plan, stage = self._prepare(
+                {"keys": {self.DEPOT: self.KEY}, "gids": {self.DEPOT: self.GID}}, td)
+            self.assertEqual(set(plan["depots"]), {self.DEPOT})
+            info = plan["depots"][self.DEPOT]
+            self.assertEqual(info["gid"], self.GID)
+            self.assertEqual(info["key"], self.KEY)
+            fname = "{}_{}.manifest".format(self.DEPOT, self.GID)
+            self.assertEqual(info["manifest"], fname)
+            self.assertTrue((stage / fname).is_file())
+            # config=null -> installdir 回退到净化的 common.name
+            self.assertEqual(plan["installdir"], "Diag")
+
+    def test_public_only_appinfo_without_lua_still_raises(self):
+        """没有 lua 兜底时保持原报错。"""
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._prepare(None, td)
+            self.assertIn("没有可下载的 windows depot", str(ctx.exception))
+
+    def test_public_only_appinfo_key_only_raises_hint(self):
+        """lua 只有 key 没有 setManifestid(gid) 时，报错要能指导用户。"""
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._prepare({"keys": {self.DEPOT: self.KEY}, "gids": {}}, td)
+            self.assertIn("setManifestid", str(ctx.exception))
+
+
 class ManifestIdsTest(unittest.TestCase):
     def test_request_code_ok(self):
         with mock.patch.object(manifest_ids.cdn, "get",
