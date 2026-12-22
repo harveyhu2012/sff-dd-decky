@@ -37,13 +37,13 @@ import job_manager
 # 惰性加载 = 首次 RPC 调用时才 import，成功后终身缓存。
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
-_ENGINE_EXPECTED = ("register", "lua_parse", "manifest_sources", "verify",
-                    "cloud_sync")  # 新版引擎必须含的模块（升级完整性检查）
+_ENGINE_EXPECTED = ("register", "lua_parse", "lua_sources", "manifest_sources",
+                    "verify", "cloud_sync")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
 appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
-lua_parse = manifest_sources = None
+lua_parse = lua_sources = manifest_sources = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 sff_verify = None
@@ -58,7 +58,7 @@ def _ensure_engine():
     """
     global _engine_loaded, _ENGINE_ERROR
     global appinfo, cdn, chunk_dl, deep_clean, depotkeys, installer, register
-    global lua_parse, manifest_sources
+    global lua_parse, lua_sources, manifest_sources
     global sff_library, sff_manifest, manifest_ids, pipeline
     global storesearch, uninstaller
     global sff_verify
@@ -85,7 +85,7 @@ def _ensure_engine():
         try:
             from sff_dd import (appinfo, cdn, chunk_dl, cloud_sync, deep_clean,
                                 depotkeys, installer, library as sff_library,
-                                lua_parse, manifest as sff_manifest,
+                                lua_parse, lua_sources, manifest as sff_manifest,
                                 manifest_ids, manifest_sources, pipeline,
                                 register, storesearch, uninstaller,
                                 verify as sff_verify)
@@ -102,7 +102,7 @@ def _ensure_engine():
             import traceback as _tb
             _ENGINE_ERROR = _exc.__class__.__name__ + ": " + str(_exc) + "\n" + _tb.format_exc()
             appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
-            lua_parse = manifest_sources = None
+            lua_parse = lua_sources = manifest_sources = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
             storesearch = uninstaller = sff_verify = cloud_sync = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
@@ -1810,6 +1810,21 @@ def _start_cloud_watchdog():
     _CLOUD_WATCHDOG_THREAD.start()
 
 
+def _appinfo_needs_lua(appid):
+    """AppInfo 是否缺 depots（Valve 只给 public_only）→ 需要 lua 的 gid 兜底。"""
+    try:
+        app = appinfo.fetch_info(appid)
+        plan = appinfo.plan_depots(appid, app)
+        return not (plan.get("depots") or {})
+    except Exception as exc:
+        try:
+            decky.logger.info("[安装 %s] 判断 AppInfo 是否缺 depots 失败：%s",
+                              appid, exc)
+        except Exception:
+            pass
+        return False
+
+
 def _run_install_job(job, appid):
     """安装任务体：完整 pipeline（查询→下载→落盘）。"""
     if pipeline is None:
@@ -1841,6 +1856,27 @@ def _run_install_job(job, appid):
                               len(overrides.get("gids") or {}))
     except Exception:
         overrides = None
+    # 0.1.36：AppInfo 只有 public_only（depots 空）且没有 lua gid 时，
+    # 自动按 appid 去社区 lua 源找 lua（maniluahub / trionine）并合并进 userkeys
+    if not ((overrides or {}).get("gids") or {}):
+        try:
+            if _appinfo_needs_lua(appid):
+                got = lua_sources.fetch_lua(appid)
+                if got:
+                    _added, _updated, _saved = merge_user_keys(
+                        got["keys"], appid, got["gids"])
+                    job.log("[lua] 自动获取 lua（来源 {}）：depot {} / gid {}".format(
+                        got["source"], ", ".join(sorted(got["gids"])),
+                        ", ".join(got["gids"].values())))
+                    decky.logger.info(
+                        "[安装 %s] 自动 lua：source=%s gids=%s saved=%s",
+                        appid, got["source"], got["gids"], _saved)
+                    overrides = lua_overrides_for(appid)
+                else:
+                    job.log("[lua] AppInfo 为 public_only，但所有 lua 源都没有可用 lua")
+        except Exception as exc:
+            decky.logger.warning("[安装 %s] 自动 lua 失败：%s", appid, exc)
+            job.log("[lua] 自动获取失败：{}".format(exc))
     # lua 配套 manifest（原件同目录散放 / zip 内）：只在本次安装用，
     # zip 内条目临时解到 <work>/<appid>/local-manifests（装完随 work 清理）
     extra_manifest_dirs = []

@@ -6,8 +6,8 @@
   1. 本地已有 ``<depot>_<gid>.manifest``（stage 缓存 / Steam 三处 depotcache）；
   2. GitHub raw 镜像仓库（直接存放 ``<depot>_<gid>.manifest``，**免请求码**）；
   3. ``gmrc.wudrm.com`` 取请求码 → CDN 下载（原唯一来源）；
-  4. 其它请求码镜像（``manifest.steam.run`` / ``manifest.opensteamtool.com``，
-     实测 500 / 403，仅作最后兜底）。
+  4. 其它请求码镜像（0.1.36 起支持 ``{depot}`` 占位符：``20770407.xyz``
+     实测可用；``manifest.steam.run`` / ``manifest.opensteamtool.com`` 常挂兜底）。
 
 每个源拿到的字节都要过 :func:`manifest.validate` + ``verify_identity``，
 不合法的直接丢，换下一个源；全部失败才抛 RuntimeError（带每个源的原因）。
@@ -35,10 +35,12 @@ GITHUB_REPOS = (
     "Sainan/k25FCdfEOoEJ42S6",
 )
 
-# 请求码镜像（gid → 纯数字请求码）；实测常挂，排 gmrc 之后
+# 请求码镜像（gid → 纯数字请求码）；模板里可用 {depot} / {gid}，排 gmrc 之后。
+# 20770407（depot+gid）0.1.36 实测可用；后两个常挂（500/403），仅兜底。
 MANIFEST_MIRRORS = (
-    ("manifest.steam.run", "https://manifest.steam.run/api/manifest/{}"),
-    ("manifest.opensteamtool.com", "https://manifest.opensteamtool.com/{}"),
+    ("20770407", "https://20770407.xyz/manifest/{depot}/{gid}"),
+    ("manifest.steam.run", "https://manifest.steam.run/api/manifest/{gid}"),
+    ("manifest.opensteamtool.com", "https://manifest.opensteamtool.com/{gid}"),
 )
 
 # Steam 三处 depotcache（互相独立，见 deep_clean.py 说明）
@@ -138,10 +140,11 @@ def fetch_manifest_bytes(depot_id, gid, local_dirs=None, progress=None):
     except Exception as exc:
         tries.append("gmrc：{}".format(exc))
 
-    # 4) 其他请求码镜像（常挂，兜底）
+    # 4) 其他请求码镜像（20770407 可用；余下常挂兜底）
     for label, template in MANIFEST_MIRRORS:
         try:
-            raw = cdn.get(template.format(gid), timeout=MIRROR_TIMEOUT,
+            url = template.format(depot=depot_id, gid=gid)
+            raw = cdn.get(url, timeout=MIRROR_TIMEOUT,
                           headers=cdn.BROWSER_UA)
             code = raw.decode("utf-8", "ignore").strip()
             if not code.isdigit():

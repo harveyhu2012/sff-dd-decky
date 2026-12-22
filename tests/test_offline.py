@@ -1627,6 +1627,31 @@ class ManifestSourcesTest(unittest.TestCase):
         self.assertEqual(source, "gmrc")
         self.assertTrue(data)
 
+    def test_mirror_template_with_depot_placeholder(self):
+        """0.1.36：20770407 模板带 {depot}/{gid}，能拼出正确 URL 并命中。"""
+        seen = []
+
+        def fake_get(url, timeout=60, headers=None):
+            seen.append(url)
+            if "raw.githubusercontent.com" in url:
+                raise OSError("github 404")
+            if "20770407.xyz" in url:
+                return b"12345\n"
+            raise OSError("其它镜像挂")
+
+        with mock.patch.object(manifest_sources.cdn, "get", side_effect=fake_get), \
+                mock.patch.object(manifest_sources.manifest_ids, "request_code",
+                                  side_effect=ValueError("gmrc 挂")), \
+                mock.patch.object(manifest_sources.cdn, "fetch_manifest",
+                                  return_value=self._valid()) as fm:
+            data, source = manifest_sources.fetch_manifest_bytes(
+                self.DEPOT, self.GID)
+        self.assertEqual(source, "20770407")
+        self.assertTrue(any(
+            "20770407.xyz/manifest/%s/%s" % (self.DEPOT, self.GID) in u
+            for u in seen))
+        fm.assert_called_once()
+
     def test_all_sources_fail_raises_with_reasons(self):
         with mock.patch.object(manifest_sources.cdn, "get",
                                side_effect=OSError("net down")), \

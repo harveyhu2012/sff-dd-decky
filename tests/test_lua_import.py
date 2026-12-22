@@ -435,6 +435,101 @@ class LuaRpcTest(unittest.TestCase):
         self.assertTrue(any("[DLC]" in line for line in job.logs))
 
 
+class AutoLuaFillTest(unittest.TestCase):
+    """0.1.36：AppInfo 只有 public_only 且无 lua gid 时，自动去 lua 源补全。"""
+
+    APPID = "2786680"
+    DEPOT = "2786681"
+    GID = "6432693176925973402"
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._orig_runtime = main.decky.DECKY_PLUGIN_RUNTIME_DIR
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._td.name
+
+    def tearDown(self):
+        main.decky.DECKY_PLUGIN_RUNTIME_DIR = self._orig_runtime
+        self._td.cleanup()
+
+    def _run(self, got, app=None):
+        calls = {}
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls["kwargs"] = kwargs
+                return {"install": None, "download": {}}
+
+        empty_app = app if app is not None else {
+            "common": {"name": "Diag"}, "config": None, "depots": None}
+        fake_appinfo = types.SimpleNamespace(
+            fetch_info=lambda _a: empty_app,
+            plan_depots=engine_appinfo.plan_depots)
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "appinfo", fake_appinfo), \
+                mock.patch.object(main, "lua_sources",
+                                  types.SimpleNamespace(
+                                      fetch_lua=lambda _a, progress=None: got)), \
+                mock.patch.object(main, "install_work_dir",
+                                  return_value=self._td.name), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            job = _FakeJob(self.APPID)
+            main._run_install_job(job, self.APPID)
+        return calls, job
+
+    def test_auto_fill_from_source(self):
+        got = {
+            "source": "maniluahub", "appid": self.APPID, "text": "...",
+            "tokens": {},
+            "keys": {self.DEPOT: KEY_A},
+            "gids": {self.DEPOT: self.GID},
+        }
+        calls, job = self._run(got)
+        self.assertEqual(calls["kwargs"]["lua_overrides"]["gids"],
+                         {self.DEPOT: self.GID})
+        self.assertEqual(calls["kwargs"]["lua_overrides"]["keys"][self.DEPOT],
+                         KEY_A)
+        data = main.load_userkeys()
+        self.assertEqual(data["pins"][self.APPID], {self.DEPOT: self.GID})
+        self.assertTrue(any("自动获取 lua" in ln for ln in job.logs))
+
+    def test_auto_fill_none_still_installs_and_logs(self):
+        calls, job = self._run(None)
+        self.assertIsNone(calls["kwargs"].get("lua_overrides"))
+        self.assertTrue(any("没有可用 lua" in ln for ln in job.logs))
+
+    def test_without_public_only_appinfo_no_autofill(self):
+        """AppInfo 有 depots 时不做自动 lua（普通游戏不增加网络请求）。"""
+        called = {"n": 0}
+
+        def fake_fetch(_a, progress=None):
+            called["n"] += 1
+            return None
+
+        calls = {}
+
+        class FakePipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                calls["kwargs"] = kwargs
+                return {"install": None, "download": {}}
+
+        fake_appinfo = types.SimpleNamespace(
+            fetch_info=lambda _a: _FAKE_APPS["1234560"],
+            plan_depots=engine_appinfo.plan_depots)
+        with mock.patch.object(main, "pipeline", FakePipeline), \
+                mock.patch.object(main, "appinfo", fake_appinfo), \
+                mock.patch.object(main, "lua_sources",
+                                  types.SimpleNamespace(fetch_lua=fake_fetch)), \
+                mock.patch.object(main, "install_work_dir",
+                                  return_value=self._td.name), \
+                mock.patch.object(main, "load_settings", return_value={}), \
+                mock.patch.object(main, "resolve_workers", return_value=12):
+            main._run_install_job(_FakeJob("1234560"), "1234560")
+        self.assertEqual(called["n"], 0)
+
+
 class LuaLocalManifestTest(unittest.TestCase):
     """lua 配套本地 manifest：①散放 ②同包 zip ③lua 散放 + 同目录 manifest zip。"""
 
