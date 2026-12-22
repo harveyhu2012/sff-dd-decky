@@ -128,6 +128,35 @@ class CandidateExesTest(_Base):
         res = steamstub.probe_game_dir(str(game))
         self.assertFalse(res["has_steamstub"])
         self.assertEqual(res["packed"], [])
+        self.assertEqual(res["unpacked"], [])
+
+    def test_probe_reports_unpacked_when_backup_and_no_bind(self):
+        """0.1.43：exe 无 .bind 但留着 .bak_stub → unpacked（A 键菜单显示「已脱壳」）。"""
+        game = self.root / "game"
+        game.mkdir()
+        exe = game / "Game.exe"
+        _big_exe(exe, [".text", ".rdata"])
+        _write(game / "Game.exe.bak_stub",
+               _pe_bytes([".text", ".bind"], pad=200 * 1024))
+        res = steamstub.probe_game_dir(str(game))
+        self.assertFalse(res["has_steamstub"])
+        self.assertEqual([e["rel"] for e in res["unpacked"]], ["Game.exe"])
+        self.assertTrue(res["exes"][0]["has_backup"])
+        self.assertTrue(res["exes"][0]["unpacked"])
+
+    def test_packed_takes_priority_over_backup(self):
+        """Steam「验证完整性」把 exe 写回带壳版本：仍算 packed，不算已脱壳。"""
+        game = self.root / "game"
+        game.mkdir()
+        exe = game / "Game.exe"
+        _big_exe(exe, [".text", ".bind"])
+        _write(game / "Game.exe.bak_stub",
+               _pe_bytes([".text"], pad=200 * 1024))
+        res = steamstub.probe_game_dir(str(game))
+        self.assertTrue(res["has_steamstub"])
+        self.assertEqual(res["unpacked"], [])
+        self.assertTrue(res["exes"][0]["has_backup"])
+        self.assertFalse(res["exes"][0]["unpacked"])
 
 
 class UnpackGameDirTest(_Base):
@@ -239,6 +268,29 @@ class UnpackRpcTest(_Base):
         self.assertTrue(res["hasSteamstub"])
         self.assertEqual(res["packedCount"], 1)
         self.assertEqual(res["exeCount"], 1)
+        self.assertEqual(res["unpackedCount"], 0)
+        self.assertEqual(res["exes"][0]["rel"], "Game.exe")
+        self.assertTrue(res["exes"][0]["packed"])
+
+    def test_probe_steamstub_rpc_reports_unpacked(self):
+        """0.1.43：probe_steamstub 返回 unpackedCount / unpackedExes。"""
+        game = self.root / "game"
+        game.mkdir()
+        exe = game / "Game.exe"
+        _big_exe(exe, [".text", ".rdata"])
+        _write(game / "Game.exe.bak_stub",
+               _pe_bytes([".text", ".bind"], pad=200 * 1024))
+        plugin = main.Plugin()
+        with mock.patch.object(main, "_ensure_engine", return_value=True), \
+                mock.patch.object(main, "steamstub", steamstub), \
+                mock.patch.object(main, "_installed_game_info",
+                                  return_value={"game_dir": str(game)}):
+            res = asyncio.run(plugin.probe_steamstub("4348910"))
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["hasSteamstub"])
+        self.assertEqual(res["unpackedCount"], 1)
+        self.assertEqual(res["unpackedExes"], ["Game.exe"])
+        self.assertTrue(res["exes"][0]["unpacked"])
 
     def test_probe_steamstub_not_installed(self):
         plugin = main.Plugin()

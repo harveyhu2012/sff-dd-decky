@@ -4,7 +4,8 @@ import {
   listAllGames, pinManifests, probeSteamstub, startUnpack, startUninstall,
   startVerify,
 } from "../../backend";
-import type { AllGameItem } from "../../backend";
+import type { AllGameItem, SteamstubProbeResponse } from "../../backend";
+import type { ReactNode } from "react";
 import { openTab } from "../../nav";
 import { formatBytes, usePollingAny } from "../../lib/store";
 import { Column, EmptyState, Muted, Row, SectionTitle, Tag, ToneTag, UiStyles } from "../ui/primitives";
@@ -42,6 +43,12 @@ function showReport(title: string, lines: string[], warnings?: string[]) {
   );
 }
 
+// 0.1.43：A 键菜单不再固定显示「检查 SteamStub 壳」——打开菜单时探测一次：
+//   有壳 → 「脱 SteamStub 壳」；已脱壳（exe 无 .bind 但留着 .bak_stub）→「已脱壳」；
+//   其他（无壳）→ 不显示这一项。探测结果缓存 60 秒（脱壳启动时清缓存）。
+const _stubCache = new Map<string, { at: number; res: SteamstubProbeResponse }>();
+const _STUB_CACHE_MS = 60 * 1000;
+
 function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarget) {
   const pinItem = game.pinned ? (
     <MenuItem key="unpin" onSelected={() => {
@@ -64,8 +71,7 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
       固定版本
     </MenuItem>
   );
-  const items = [
-    pinItem,
+  const verifyItem = (
     <MenuItem key="verify" onSelected={() => {
       // 校验是后台任务：成功后切到队列页，那里有进度条；失败要弹窗说原因
       // （之前 void 掉返回值，点了「一点反应都没」）。
@@ -75,51 +81,76 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
       }).catch((e) => showReport("校验启动失败", [String(e)]));
     }}>
       校验文件（自动修复）
-    </MenuItem>,
-    <MenuItem key="stub" onSelected={() => {
-      // 0.1.42：只读 exe 头（毫秒级），有 .bind 段才提示一键脱壳
-      void probeSteamstub(game.appid).then((r) => {
-        if (!r.ok) {
-          showReport("检查 SteamStub 壳失败", [r.message ?? "未知原因"]);
-          return;
-        }
-        if (!r.hasSteamstub) {
-          showReport("未发现 SteamStub 壳", [
-            "扫描了 " + (r.exeCount ?? 0) + " 个 exe，没有发现 .bind 段（SteamStub 壳），无需脱壳。",
-          ]);
-          return;
-        }
-        const packed = (r.exes ?? [])
-          .filter((e) => e.packed)
-          .map((e) => "  " + e.rel);
-        showModal(
-          <ConfirmModal
-            strTitle={"发现 SteamStub 壳（" + (r.packedCount ?? packed.length) + " 个 exe）"}
-            strDescription={[
-              "检测到 .bind 段（SteamStub DRM）：未拥有环境下启动会报 65432。是否一键脱壳？",
-              ...packed,
-            ].join("\n")}
-            strOKButtonText="一键脱壳"
-            strCancelButtonText="取消"
-            bDestructiveWarning={false}
-            onOK={() => {
-              void startUnpack(game.appid, game.name).then((x) => {
-                if (x.ok) openTab("queue");
-                else showReport("脱壳启动失败", [x.message ?? "未知原因"]);
-              }).catch((e) => showReport("脱壳启动失败", [String(e)]));
-            }}
-            onCancel={() => undefined}
-          />
-        );
-      }).catch((e) => showReport("检查 SteamStub 壳失败", [String(e)]));
-    }}>
-      检查 SteamStub 壳
-    </MenuItem>,
+    </MenuItem>
+  );
+  const uninstallItem = (
     <MenuItem key="uninstall" tone="destructive" onSelected={() => confirmUninstall(game)}>
       卸载游戏
-    </MenuItem>,
-  ];
-  showContextMenu(<Menu label={game.name || ("AppID " + game.appid)}>{items}</Menu>, target);
+    </MenuItem>
+  );
+
+  const showMenu = (probe: SteamstubProbeResponse | null) => {
+    const stubItems: ReactNode[] = [];
+    if (probe && probe.ok) {
+      if (probe.hasSteamstub) {
+        const st = probe;
+        const packed = (st.exes ?? []).filter((e) => e.packed).map((e) => "  " + e.rel);
+        stubItems.push(
+          <MenuItem key="stub" onSelected={() => {
+            showModal(
+              <ConfirmModal
+                strTitle={"发现 SteamStub 壳（" + (st.packedCount ?? packed.length) + " 个 exe）"}
+                strDescription={[
+                  "检测到 .bind 段（SteamStub DRM）：未拥有环境下启动会报 65432。是否脱壳？",
+                  ...packed,
+                ].join("\n")}
+                strOKButtonText="脱 SteamStub 壳"
+                strCancelButtonText="取消"
+                bDestructiveWarning={false}
+                onOK={() => {
+                  _stubCache.delete(game.appid);
+                  void startUnpack(game.appid, game.name).then((x) => {
+                    if (x.ok) openTab("queue");
+                    else showReport("脱壳启动失败", [x.message ?? "未知原因"]);
+                  }).catch((e) => showReport("脱壳启动失败", [String(e)]));
+                }}
+                onCancel={() => undefined}
+              />
+            );
+          }}>
+            脱 SteamStub 壳
+          </MenuItem>
+        );
+      } else if ((probe.unpackedCount ?? 0) > 0) {
+        stubItems.push(
+          <MenuItem key="stub-done" disabled>
+            已脱壳
+          </MenuItem>
+        );
+      }
+    }
+    showContextMenu(
+      <Menu label={game.name || ("AppID " + game.appid)}>
+        {pinItem}
+        {verifyItem}
+        {stubItems}
+        {uninstallItem}
+      </Menu>,
+      target
+    );
+  };
+
+  const cached = _stubCache.get(game.appid);
+  if (cached && Date.now() - cached.at < _STUB_CACHE_MS) {
+    showMenu(cached.res);
+    return;
+  }
+  void probeSteamstub(game.appid)
+    .then((r) => {
+      _stubCache.set(game.appid, { at: Date.now(), res: r });
+      showMenu(r);
+    })
+    .catch(() => showMenu(null));
 }
 
 function GameRow({ game, refresh }: { game: AllGameItem; refresh: () => void }) {

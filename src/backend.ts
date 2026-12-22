@@ -196,6 +196,8 @@ export interface SteamstubExe {
   rel: string;
   size: number;
   packed: boolean;
+  /** 0.1.43：exe 当前无 .bind 且旁边留着 .bak_stub（之前脱过壳） */
+  unpacked?: boolean;
 }
 
 export interface SteamstubProbeResponse {
@@ -204,6 +206,9 @@ export interface SteamstubProbeResponse {
   message?: string;
   hasSteamstub?: boolean;
   packedCount?: number;
+  /** 0.1.43：已脱壳的 exe 数量 / 相对路径列表（A 键菜单显示「已脱壳」） */
+  unpackedCount?: number;
+  unpackedExes?: string[];
   exeCount?: number;
   exes?: SteamstubExe[];
   gameDir?: string;

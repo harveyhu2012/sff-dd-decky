@@ -2863,9 +2863,13 @@ class Plugin:
                     "ok": True,
                     "hasSteamstub": bool(res.get("has_steamstub")),
                     "packedCount": len(res.get("packed") or []),
+                    # 0.1.43：已脱壳（exe 无 .bind 但留着 .bak_stub）——菜单显示「已脱壳」
+                    "unpackedCount": len(res.get("unpacked") or []),
+                    "unpackedExes": [e.get("rel") for e in (res.get("unpacked") or [])],
                     "exeCount": len(res.get("exes") or []),
                     "exes": [{"rel": e.get("rel"), "size": e.get("size"),
-                              "packed": bool(e.get("packed"))}
+                              "packed": bool(e.get("packed")),
+                              "unpacked": bool(e.get("unpacked"))}
                              for e in (res.get("exes") or [])],
                     "gameDir": game_dir,
                 }

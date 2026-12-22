@@ -121,27 +121,39 @@ def candidate_exes(game_dir):
 def probe_game_dir(game_dir):
     """扫描游戏目录，返回节区检测结果。
 
-    返回 ``{"ok", "game_dir", "has_steamstub", "packed": [...], "exes": [...]}``，
-    其中 ``exes`` 的每一项是 ``{"rel", "path", "size", "sections", "packed"}``。
+    返回 ``{"ok", "game_dir", "has_steamstub", "packed": [...],
+    "unpacked": [...], "exes": [...]}``，其中 ``exes`` 的每一项是
+    ``{"rel", "path", "size", "sections", "packed", "has_backup", "unpacked"}``。
+
+    0.1.43：``unpacked`` = 当前 exe 已无 ``.bind`` 段、但旁边还留着
+    ``<exe>.bak_stub`` 备份（之前脱过壳）—— A 键菜单据此显示「已脱壳」。
+    若 exe 又被 Steam「验证完整性」写回带壳版本（有 ``.bind``），仍算 packed
+    （``unpacked`` 为 False，菜单显示「脱 SteamStub 壳」）。
     """
     game_dir = str(game_dir)
     exes = []
     for path in candidate_exes(game_dir):
         secs = read_sections(path)
         rel = os.path.relpath(path, game_dir).replace("\\", "/")
+        packed = ".bind" in secs
+        has_backup = os.path.isfile(path + ".bak_stub")
         exes.append({
             "rel": rel,
             "path": path,
             "size": _stat_size(path),
             "sections": secs,
-            "packed": ".bind" in secs,
+            "packed": packed,
+            "has_backup": has_backup,
+            "unpacked": bool(has_backup and not packed),
         })
     packed = [e for e in exes if e["packed"]]
+    unpacked = [e for e in exes if e["unpacked"]]
     return {
         "ok": True,
         "game_dir": game_dir,
         "has_steamstub": bool(packed),
         "packed": packed,
+        "unpacked": unpacked,
         "exes": exes,
     }
 
