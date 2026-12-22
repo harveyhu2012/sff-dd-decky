@@ -1,7 +1,8 @@
 import { DialogButton, ConfirmModal, Menu, MenuItem, showModal, showContextMenu } from "@decky/ui";
 import { FaFolderOpen } from "react-icons/fa";
 import {
-  listAllGames, pinManifests, startUninstall, startVerify,
+  listAllGames, pinManifests, probeSteamstub, startUnpack, startUninstall,
+  startVerify,
 } from "../../backend";
 import type { AllGameItem } from "../../backend";
 import { openTab } from "../../nav";
@@ -74,6 +75,45 @@ function openGameMenu(game: AllGameItem, refresh: () => void, target?: EventTarg
       }).catch((e) => showReport("校验启动失败", [String(e)]));
     }}>
       校验文件（自动修复）
+    </MenuItem>,
+    <MenuItem key="stub" onSelected={() => {
+      // 0.1.42：只读 exe 头（毫秒级），有 .bind 段才提示一键脱壳
+      void probeSteamstub(game.appid).then((r) => {
+        if (!r.ok) {
+          showReport("检查 SteamStub 壳失败", [r.message ?? "未知原因"]);
+          return;
+        }
+        if (!r.hasSteamstub) {
+          showReport("未发现 SteamStub 壳", [
+            "扫描了 " + (r.exeCount ?? 0) + " 个 exe，没有发现 .bind 段（SteamStub 壳），无需脱壳。",
+          ]);
+          return;
+        }
+        const packed = (r.exes ?? [])
+          .filter((e) => e.packed)
+          .map((e) => "  " + e.rel);
+        showModal(
+          <ConfirmModal
+            strTitle={"发现 SteamStub 壳（" + (r.packedCount ?? packed.length) + " 个 exe）"}
+            strDescription={[
+              "检测到 .bind 段（SteamStub DRM）：未拥有环境下启动会报 65432。是否一键脱壳？",
+              ...packed,
+            ].join("\n")}
+            strOKButtonText="一键脱壳"
+            strCancelButtonText="取消"
+            bDestructiveWarning={false}
+            onOK={() => {
+              void startUnpack(game.appid, game.name).then((x) => {
+                if (x.ok) openTab("queue");
+                else showReport("脱壳启动失败", [x.message ?? "未知原因"]);
+              }).catch((e) => showReport("脱壳启动失败", [String(e)]));
+            }}
+            onCancel={() => undefined}
+          />
+        );
+      }).catch((e) => showReport("检查 SteamStub 壳失败", [String(e)]));
+    }}>
+      检查 SteamStub 壳
     </MenuItem>,
     <MenuItem key="uninstall" tone="destructive" onSelected={() => confirmUninstall(game)}>
       卸载游戏

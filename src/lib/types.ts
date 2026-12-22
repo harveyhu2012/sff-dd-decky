@@ -19,6 +19,7 @@ export interface JobSnapshot {
   startedAt: number;
   finishedAt: number;
   cancelled: boolean;
+  extra?: Record<string, any>;
   logs: string[];
 }
 

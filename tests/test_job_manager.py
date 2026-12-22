@@ -26,6 +26,7 @@ class TestJob(unittest.TestCase):
         self.assertEqual(snap["name"], "Portal 2")
         self.assertEqual(snap["status"], "queued")
         self.assertFalse(snap["cancelled"])
+        self.assertEqual(snap["extra"], {})
 
     def test_progress_coercion(self):
         job = Job("j", "install", "1")

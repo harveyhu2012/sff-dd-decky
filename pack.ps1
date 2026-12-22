@@ -161,7 +161,8 @@ $dst   = Join-Path $stage 'sff-dd-decky'
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 
 $items = @('dist', 'sff_dd', 'main.py', 'job_manager.py', 'manifest_tools.py',
-           'plugin.json', 'package.json', 'LICENSE', 'README.md')
+           'plugin.json', 'package.json', 'LICENSE', 'README.md',
+           'third_party')
 foreach ($n in $items) {
     $p = Join-Path $src $n
     if (Test-Path -LiteralPath $p) {

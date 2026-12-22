@@ -1,4 +1,4 @@
-﻿import { DialogButton, Focusable, staticClasses, type GamepadEvent, GamepadButton } from "@decky/ui";
+﻿import { ConfirmModal, DialogButton, Focusable, showModal, staticClasses, type GamepadEvent, GamepadButton } from "@decky/ui";
 import { definePlugin, routerHook } from "@decky/api";
 import { FaCloud, FaCog, FaDownload, FaGamepad, FaListUl } from "react-icons/fa";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -13,7 +13,7 @@ import { formatBytes, useJobs } from "./lib/store";
 import { ActionButton, Muted, Row, Tag, UiStyles } from "./components/ui/primitives";
 import { GameArt } from "./components/ui/GameArt";
 import { getSteamAppName, useCurrentAppId } from "./steam";
-import { listAllGames, startInstall } from "./backend";
+import { ackSteamstubPrompt, listAllGames, startInstall, startUnpack } from "./backend";
 import type { AllGameItem } from "./backend";
 
 // SFF: 布局整体对齐原版 DownloaderPage——左侧 196px 侧栏（banner + 四个竖排
@@ -21,9 +21,9 @@ import type { AllGameItem } from "./backend";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261222-142137-5112";
+const BUILD_ID = "20261222-150441-2586";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
-const VERSION = "0.1.41";
+const VERSION = "0.1.42";
 
 const PAGES: PageTab[] = ["downloader", "queue", "library", "cloud", "settings"];
 
@@ -53,11 +53,61 @@ function NavItem({ icon, label, badge, active, onClick, buttonRef }: {
   );
 }
 
+// 0.1.42：安装完成后自动检测 SteamStub 壳，有壳弹窗确认是否一键脱壳。
+// 模块级 Set：QAM 面板重挂载后不再重复提示同一任务。
+const _stubPrompted = new Set<string>();
+
 function SffDeckPage() {
   const [tab, setTab] = useState<PageTab>(getPendingTab() || "downloader");
   const [jobs] = useJobs();
   const activeCount = jobs.filter(
     (j) => j.status === "queued" || j.status === "running").length;
+
+  // 0.1.42：安装完成时后端已检测 SteamStub 壳并写入 job.extra.steamstub
+  // （与云存档自动拉取同一时机）；这里看到就弹窗确认是否一键脱壳，
+  // 同一任务只提示一次，ack 后清后端标记（重开面板不再重复提示）
+  useEffect(() => {
+    for (const j of jobs) {
+      if (j.kind !== "install" || j.status !== "done") continue;
+      const st = j.extra?.steamstub as
+        { packedCount?: number; exes?: string[] } | undefined;
+      if (!st) continue;
+      const key = j.id + ":" + j.finishedAt;
+      if (_stubPrompted.has(key)) continue;
+      _stubPrompted.add(key);
+      void ackSteamstubPrompt(j.id).catch(() => undefined);
+      const exes = st.exes ?? [];
+      showModal(
+        <ConfirmModal
+          strTitle={"检测到 SteamStub 壳（" + (st.packedCount ?? exes.length) + " 个 exe）"}
+          strDescription={[
+            "「" + (j.name || j.appId) + "」带 SteamStub DRM（.bind 段），未拥有环境下启动会报 65432。是否一键脱壳？",
+            ...exes.map((e) => "  " + e),
+          ].join("\n")}
+          strOKButtonText="一键脱壳"
+          strCancelButtonText="暂不脱壳"
+          bDestructiveWarning={false}
+          onOK={() => {
+            void startUnpack(j.appId, j.name || "").then((x) => {
+              if (x.ok) {
+                openTab("queue");
+              } else {
+                showModal(
+                  <ConfirmModal
+                    strTitle="脱壳启动失败"
+                    strDescription={x.message ?? "未知原因"}
+                    strOKButtonText="知道了"
+                    onOK={() => undefined}
+                  />
+                );
+              }
+            }).catch(() => undefined);
+          }}
+          onCancel={() => undefined}
+        />
+      );
+    }
+  }, [jobs]);
 
   const sidebarRef = useRef<HTMLDivElement>(null);
   const navRefs = useRef<Partial<Record<PageTab, HTMLDivElement | null>>>({});

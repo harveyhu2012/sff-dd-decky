@@ -38,7 +38,8 @@ import job_manager
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
 _ENGINE_EXPECTED = ("register", "lua_parse", "lua_sources", "manifest_sources",
-                    "verify", "cloud_sync")  # 新版引擎必须含的模块（升级完整性检查）
+                    "verify", "cloud_sync",
+                    "steamstub")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
@@ -48,6 +49,7 @@ sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 sff_verify = None
 cloud_sync = None                   # 方案 A：存档手动云同步（sff_dd/cloud_sync.py）
+steamstub = None                    # 0.1.42：SteamStub 壳检测 / 脱壳（sff_dd/steamstub.py）
 
 
 def _ensure_engine():
@@ -63,6 +65,7 @@ def _ensure_engine():
     global storesearch, uninstaller
     global sff_verify
     global cloud_sync
+    global steamstub
     if _engine_loaded:
         return True
     with _ENGINE_LOCK:
@@ -87,7 +90,7 @@ def _ensure_engine():
                                 depotkeys, installer, library as sff_library,
                                 lua_parse, lua_sources, manifest as sff_manifest,
                                 manifest_ids, manifest_sources, pipeline,
-                                register, storesearch, uninstaller,
+                                register, steamstub, storesearch, uninstaller,
                                 verify as sff_verify)
             _ENGINE_ERROR = ""
             _engine_loaded = True
@@ -105,6 +108,7 @@ def _ensure_engine():
             lua_parse = lua_sources = manifest_sources = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
             storesearch = uninstaller = sff_verify = cloud_sync = None
+            steamstub = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
             try:
                 with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
@@ -1226,6 +1230,71 @@ def _cancel_cleanup_for_restored(job):
     return None
 
 
+def _installed_game_info(appid):
+    """已装游戏的信息（含 game_dir）；没有 ACF（未安装）返回 None。"""
+    if sff_library is None:
+        return None
+    steam_root = detect_steam_root()
+    if not steam_root:
+        return None
+    try:
+        info = sff_library.describe(str(appid), steam_root)
+    except Exception:
+        return None
+    if not info or not info.get("acf_path"):
+        return None
+    return info
+
+
+def _run_unpack_job(job, appid):
+    """脱壳任务体：检测 SteamStub 壳（.bind）→ mono + Steamless 脱壳。"""
+    if steamstub is None:
+        raise RuntimeError("引擎缺 steamstub 模块（请重装插件）")
+    info = _installed_game_info(appid)
+    game_dir = (info or {}).get("game_dir") or ""
+    if not game_dir:
+        raise RuntimeError("找不到已安装的游戏目录（appid {}）".format(appid))
+    if not os.path.isdir(game_dir):
+        raise RuntimeError("游戏目录不存在：{}".format(game_dir))
+    job.set_phase("== 检查 SteamStub 壳 ==")
+    probe = steamstub.probe_game_dir(game_dir)
+    exes = probe.get("exes") or []
+    packed = probe.get("packed") or []
+    decky.logger.info("[脱壳 %s] 候选 exe %d 个，带 .bind 壳 %d 个",
+                      appid, len(exes), len(packed))
+    job.log("[检测] 候选 exe {} 个，带 SteamStub 壳（.bind）{} 个".format(
+        len(exes), len(packed)))
+    if not packed:
+        job.finish_ok("未发现 SteamStub 壳（无需脱壳）")
+        return
+    for item in packed:
+        job.log("[检测] 带壳：{}（{} 字节）".format(
+            item.get("rel"), item.get("size")))
+    job.set_phase("== 脱壳（mono + Steamless）==")
+
+    def _progress(msg):
+        if job.cancelled:
+            raise KeyboardInterrupt("cancelled")
+        job.log(str(msg))
+
+    report = steamstub.unpack_game_dir(game_dir, progress=_progress)
+    unpacked = report.get("unpacked") or []
+    failed = report.get("failed") or []
+    for rel in unpacked:
+        decky.logger.info("[脱壳 %s] 已脱壳：%s", appid, rel)
+    lines = []
+    if report.get("message"):
+        lines.append(report["message"])
+    lines.extend(unpacked)
+    for item in failed:
+        job.log("[失败] {}：{}".format(item.get("rel"), item.get("error")))
+    lines.append("原 exe 已备份为 *.bak_stub；请重新启动游戏")
+    if not report.get("ok"):
+        raise RuntimeError("\n".join(lines))
+    job.set_phase("已脱壳 {} 个 exe".format(len(unpacked)), log=False)
+    job.finish_ok("\n".join(lines))
+
+
 def _run_verify_job(job, appid):
     """校验任务体：Steam 式「验证文件完整性」—— 发现坏块直接修复。"""
     if sff_verify is None:
@@ -2134,6 +2203,25 @@ def _run_install_job(job, appid):
             job.log("[云同步] 已入队：安装后自动拉取存档")
     except Exception as exc:
         decky.logger.info("[云同步] 安装后自动拉取失败 %s: %s", appid, exc)
+    # 0.1.42：装完自动检测 SteamStub 壳（.bind 段）——和云存档拉取同一时机；
+    # 有壳写入 job.extra["steamstub"]，前端看到后弹窗确认是否一键脱壳
+    try:
+        if steamstub is not None:
+            _info = _installed_game_info(appid)
+            _gdir = (_info or {}).get("game_dir") or ""
+            if _gdir and os.path.isdir(_gdir):
+                _probe = steamstub.probe_game_dir(_gdir)
+                _packed = _probe.get("packed") or []
+                if _packed:
+                    _rels = [e.get("rel") for e in _packed]
+                    job.extra["steamstub"] = {
+                        "packedCount": len(_rels), "exes": _rels}
+                    job.log("[脱壳] 检测到 SteamStub 壳（.bind）：{}".format(
+                        ", ".join(_rels)))
+                    decky.logger.info("[安装 %s] 检测到 SteamStub 壳：%s",
+                                      appid, _rels)
+    except Exception as exc:
+        decky.logger.info("[安装 %s] SteamStub 检测失败：%s", appid, exc)
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
     lines = (report.describe()
@@ -2749,6 +2837,80 @@ class Plugin:
         except Exception as exc:
             decky.logger.exception("start_verify failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def probe_steamstub(self, app_id: str) -> dict:
+        """检查已安装游戏是否带 SteamStub 壳（.bind 段）——只读 exe 头，毫秒级。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            normalized = str(app_id).strip()
+            if not normalized.isdigit():
+                return {"ok": False, "code": "invalid_app_id",
+                        "message": "AppID 必须是数字"}
+
+            def _probe():
+                info = _installed_game_info(normalized)
+                if not info or not info.get("game_dir"):
+                    return {"ok": False, "code": "not_installed",
+                            "message": "找不到已安装的游戏（没有 ACF 或 installdir）"}
+                game_dir = info["game_dir"]
+                if not os.path.isdir(game_dir):
+                    return {"ok": False, "code": "no_game_dir",
+                            "message": "游戏目录不存在：{}".format(game_dir)}
+                res = steamstub.probe_game_dir(game_dir)
+                return {
+                    "ok": True,
+                    "hasSteamstub": bool(res.get("has_steamstub")),
+                    "packedCount": len(res.get("packed") or []),
+                    "exeCount": len(res.get("exes") or []),
+                    "exes": [{"rel": e.get("rel"), "size": e.get("size"),
+                              "packed": bool(e.get("packed"))}
+                             for e in (res.get("exes") or [])],
+                    "gameDir": game_dir,
+                }
+
+            return _json_safe(await asyncio.to_thread(_probe))
+        except Exception as exc:
+            decky.logger.exception("probe_steamstub failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def start_unpack(self, app_id: str, name: str = "") -> dict:
+        """一键脱壳：检测 SteamStub 壳并调用 Steamless 脱壳（后台任务）。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            normalized = str(app_id).strip()
+            if not normalized.isdigit():
+                return {"ok": False, "code": "invalid_app_id",
+                        "message": "AppID 必须是数字"}
+            job, error = job_manager.job_manager.submit(
+                "unpack", normalized, name,
+                target=lambda j: _run_unpack_job(j, normalized))
+            if error:
+                message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
+                           else "已有任务进行中" if error == "busy"
+                           else error)
+                return {"ok": False, "code": error, "message": message}
+            return {"ok": True, "jobId": job.id}
+        except Exception as exc:
+            decky.logger.exception("start_unpack failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def ack_steamstub_prompt(self, job_id: str) -> dict:
+        """0.1.42：前端弹过「一键脱壳」提示后调用，清掉 job.extra 标记（不再重复提示）。"""
+        try:
+            job = job_manager.job_manager.get(str(job_id))
+            if job is None:
+                return {"ok": False, "code": "not_found"}
+            try:
+                job.extra.pop("steamstub", None)
+            except Exception:
+                pass
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
 
     # ---------------- 方案 A：存档手动云同步（WebDAV） ----------------
 

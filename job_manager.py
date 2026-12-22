@@ -49,6 +49,9 @@ class Job(object):
         self.bytes_done = 0
         self.bytes_total = 0
         self.error = ""
+        # 可选扩展字段（字典，JSON 安全）：如安装完成后检测到的 SteamStub 壳
+        # 信息 → 前端据 job 快照弹「一键脱壳」确认（0.1.42）
+        self.extra = {}
         self.started_at = time.time()
         self.finished_at = 0.0
 
@@ -158,6 +161,7 @@ class Job(object):
             "finishedAt": self.finished_at,
             "cancelled": self.cancelled,
             "speed": self.speed() if self.status == "running" else 0,
+            "extra": dict(self.extra),
             "logs": logs[-50:],
         }
 

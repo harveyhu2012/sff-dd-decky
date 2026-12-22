@@ -47,6 +47,7 @@ export interface JobSnapshot {
   startedAt: number;
   finishedAt: number;
   cancelled: boolean;
+  extra?: Record<string, any>;
   logs: string[];
 }
 
@@ -189,6 +190,34 @@ export const resumeJob = callable<
 export const startVerify = callable<
   [appId: string, name: string], { ok: boolean; jobId?: string; code?: string; message?: string }
 >("start_verify");
+
+// 0.1.42：SteamStub 壳（.bind 段）检测 / 一键脱壳
+export interface SteamstubExe {
+  rel: string;
+  size: number;
+  packed: boolean;
+}
+
+export interface SteamstubProbeResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  hasSteamstub?: boolean;
+  packedCount?: number;
+  exeCount?: number;
+  exes?: SteamstubExe[];
+  gameDir?: string;
+}
+
+export const probeSteamstub = callable<
+  [appId: string], SteamstubProbeResponse
+>("probe_steamstub");
+export const startUnpack = callable<
+  [appId: string, name: string], { ok: boolean; jobId?: string; code?: string; message?: string }
+>("start_unpack");
+export const ackSteamstubPrompt = callable<
+  [jobId: string], { ok: boolean; code?: string }
+>("ack_steamstub_prompt");
 export const removeJob = callable<
   [jobId: string], { ok: boolean; message?: string }
 >("remove_job");
