@@ -1372,6 +1372,51 @@ class UfsRootOverrideTest(unittest.TestCase):
                         side_effect=RuntimeError("offline")):
             self.assertEqual(cloud_sync.ufs_root_addpaths("3110760"), {})
 
+    def test_root_name_case_insensitive(self):
+        """0.1.47：root/useinstead 名字比较不区分大小写（对齐 CloudRedirect 的 _stricmp）。"""
+        info = {"ufs": {"rootoverrides": {"0": {
+            "root": "WinAppDataRoaming", "useinstead": "winappdataroaming",
+            "addpath": "SomeGame/Saves/", "os": "windows"}}}}
+        with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+            got = cloud_sync.ufs_root_addpaths("999002")
+        self.assertEqual(got, {"4": "SomeGame/Saves"})
+
+    def test_unknown_root_name_ignored(self):
+        info = {"ufs": {"rootoverrides": {"0": {
+            "root": "WinSomethingElse", "addpath": "X/", "os": "Windows"}}}}
+        with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+            self.assertEqual(cloud_sync.ufs_root_addpaths("999003"), {})
+
+    def test_wincommonappdata_mapped(self):
+        info = {"ufs": {"rootoverrides": {"0": {
+            "root": "WinCommonAppData", "addpath": "CommonSaves/",
+            "os": "Windows"}}}}
+        with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+            self.assertEqual(cloud_sync.ufs_root_addpaths("999004"),
+                             {"10": "CommonSaves"})
+
+    def test_failure_retries_after_short_ttl(self):
+        """0.1.47：AppInfo 失败只缓存 60 秒 —— TTL 过期后再调会重试并成功。"""
+        calls = []
+
+        def fake_fetch(aid):
+            calls.append(aid)
+            if len(calls) == 1:
+                raise RuntimeError("offline")
+            return {"ufs": {"rootoverrides": {"0": {
+                "root": "winappdatalocal",
+                "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
+
+        with mock.patch("sff_dd.appinfo.fetch_info", side_effect=fake_fetch):
+            self.assertEqual(cloud_sync.ufs_root_addpaths("999005"), {})
+            ts, data, ok = cloud_sync._UFS_OVERRIDE_CACHE["999005"]
+            self.assertFalse(ok)
+            # 把失败缓存时间往前拨 61 秒（模拟 60 秒重试 TTL 过期）
+            cloud_sync._UFS_OVERRIDE_CACHE["999005"] = (ts - 61.0, data, ok)
+            got = cloud_sync.ufs_root_addpaths("999005")
+        self.assertEqual(got, {"3": "Alabaster Dawn/Saves"})
+        self.assertEqual(len(calls), 2)
+
 
 class PerfHelpersTest(unittest.TestCase):
     """0.1.29：sha256 缓存 / 备份列表不哈希 / 目录统计。"""

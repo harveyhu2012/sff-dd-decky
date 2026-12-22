@@ -742,21 +742,27 @@ _ROOT_DIRS = {
 
 # 0.1.46：AppInfo ufs.rootoverrides 里的 root 是**名字**（WinAppDataLocal 等），
 # remotecache.vdf 里的 root 是**编号**（3 等）；这里做名字 → 编号的映射。
+# 0.1.47：key 全部小写（查找时 .lower()，对齐 CloudRedirect 的 _stricmp），
+# 并补上 WinCommonAppData（= ProgramData）。
 _UFS_ROOT_IDS = {
-    "GameInstall": "1",
-    "WinMyDocuments": "2",
-    "WinAppDataLocal": "3",
-    "WinAppDataRoaming": "4",
-    "WinSavedGames": "9",
-    "WinProgramData": "10",
-    "WinAppDataLocalLow": "12",
-    "WindowsHome": "18",
-    "WinUserProfile": "18",
+    "gameinstall": "1",
+    "winmydocuments": "2",
+    "winappdatalocal": "3",
+    "winappdataroaming": "4",
+    "winsavedgames": "9",
+    "winprogramdata": "10",
+    "wincommonappdata": "10",
+    "winappdatalocallow": "12",
+    "windowshome": "18",
+    "winuserprofile": "18",
 }
 
-# {appid: (ts, {root_num: addpath})} —— 避免每个文件每个 watchdog 轮都打 AppInfo
+# {appid: (ts, {root_num: addpath}, ok)} —— 避免每个文件每个 watchdog 轮都打 AppInfo
+# 0.1.47：AppInfo 取不到（离线/失败）时只缓存 60 秒（ok=False），下次自动重试；
+# 成功结果缓存 1 小时。
 _UFS_OVERRIDE_CACHE = {}
 _UFS_OVERRIDE_TTL = 3600.0
+_UFS_OVERRIDE_RETRY_TTL = 60.0
 
 
 def ufs_root_addpaths(appid):
@@ -771,14 +777,19 @@ def ufs_root_addpaths(appid):
     remotecache.vdf 里 rel = ``Default/System.save``（root=3），但真实文件在
     ``AppData/Local/Alabaster Dawn/Saves/Default/System.save`` —— 少了 addpath
     这一层就找不到存档（0.1.45 前 3110760 扫到 0 个文件 → 被自动同步跳过）。
-    取不到 AppInfo（离线/解析失败）返回 ``{}``（缓存 1 小时，避免反复超时）。
+
+    0.1.47：root 名字比较不区分大小写；AppInfo 失败只缓存 60 秒（下次重试），
+    成功结果缓存 1 小时。
     """
     appid = str(appid)
     now = time.time()
     cached = _UFS_OVERRIDE_CACHE.get(appid)
-    if cached is not None and now - cached[0] < _UFS_OVERRIDE_TTL:
-        return cached[1]
+    if cached is not None:
+        ttl = _UFS_OVERRIDE_TTL if cached[2] else _UFS_OVERRIDE_RETRY_TTL
+        if now - cached[0] < ttl:
+            return cached[1]
     out = {}
+    ok = False
     try:
         from . import appinfo as _appinfo
         info = _appinfo.fetch_info(appid) or {}
@@ -790,13 +801,15 @@ def ufs_root_addpaths(appid):
             if osname and osname != "windows":
                 continue
             addpath = str(ov.get("addpath") or "").replace("\\", "/").strip("/")
-            name = str(ov.get("useinstead") or ov.get("root") or "")
+            name = str(ov.get("useinstead") or ov.get("root") or "").strip().lower()
             rid = _UFS_ROOT_IDS.get(name, "")
             if rid and addpath:
                 out[rid] = addpath
+        ok = True
     except Exception:
         out = {}
-    _UFS_OVERRIDE_CACHE[appid] = (now, out)
+        ok = False
+    _UFS_OVERRIDE_CACHE[appid] = (now, out, ok)
     return out
 
 
