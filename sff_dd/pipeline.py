@@ -290,6 +290,16 @@ def write_depots_json(plan, stage_dir):
     return path
 
 
+def _manifest_rels(manifest_path, key_hex):
+    """该 manifest 的文件相对路径集合（0.1.50 合并映射用）；读不了返回 None。"""
+    try:
+        from . import verify as _verify
+        _plan, sizes = _verify._plan_for(manifest_path, key_hex)
+        return set(sizes)
+    except Exception:
+        return None
+
+
 def download_all(plan, stage_dir, out_dir, workers=8,
                  verify_existing=True, limit=None, progress=None):
     """逐 depot 下载并组装到 out_dir，返回 ``{depot_id: result}``。
@@ -297,20 +307,50 @@ def download_all(plan, stage_dir, out_dir, workers=8,
     缺 depot key 的 depot 记为 ``{"skipped": ...}`` 并跳过，**不再当成
     致命错误**（与 docs/半移植方案.md §3.4 的约定一致；M0 老脚本也是
     只告警不中止）。
+
+    0.1.50：按 depot 顺序（sorted）**合并文件映射**（同名文件以后面的 depot
+    为准，与落盘顺序一致）。被后面 depot 覆盖的同名文件不再由前面的 depot
+    下载 —— 既省流量（Mistfall Hunter 两套发行版 41GB 同名 pak 只下一份），
+    队列页的总量/进度也不再虚高一倍（以前 43.7+43.5=87GB）。
     """
     stage_dir = Path(stage_dir)
     results = {}
-    for depot_id, info in plan["depots"].items():
+    rels_by_depot = {}
+    usable = [d for d in sorted(plan["depots"])
+              if (plan["depots"][d].get("key") or "")]
+    for depot_id in usable:
+        info = plan["depots"][depot_id]
+        rels = _manifest_rels(stage_dir / info["manifest"], info.get("key") or "")
+        if rels is None:
+            rels_by_depot = {}          # 任一 depot 读不了 → 退回不合并（宁可多下）
+            break
+        rels_by_depot[depot_id] = rels
+    owner = {}
+    for depot_id in usable:
+        for rel in rels_by_depot.get(depot_id) or ():
+            owner[rel] = depot_id
+
+    for depot_id in sorted(plan["depots"]):
+        info = plan["depots"][depot_id]
         key = info.get("key") or ""
         if not key:
             results[depot_id] = {"skipped": "缺 depot key，跳过该 depot"}
             _emit(progress, "[警告] depot {} 缺 key，跳过（不阻塞其它 depot）".format(
                 depot_id))
             continue
+        only = None
+        if rels_by_depot:
+            only = {rel for rel in (rels_by_depot.get(depot_id) or ())
+                    if owner.get(rel) == depot_id}
+            shadowed = len(rels_by_depot.get(depot_id) or ()) - len(only)
+            if shadowed:
+                _emit(progress,
+                      "[合并] depot {}: {} 个同名文件由后面的 depot 提供，跳过".format(
+                          depot_id, shadowed))
         results[depot_id] = chunk_dl.download_depot(
             stage_dir / info["manifest"], key, out_dir, depot_id=depot_id,
             workers=workers, verify_existing=verify_existing, limit=limit,
-            progress=progress)
+            progress=progress, only_rels=only)
     return results
 
 

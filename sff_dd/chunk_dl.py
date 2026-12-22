@@ -301,12 +301,19 @@ def _chunk_key(chunk, rel):
 
 
 def _ensure_size(path, size):
-    """预分配文件到目标大小（不存在则创建，偏小则扩展）。"""
+    """把文件设为精确 ``size``（不存在则创建；偏小扩展、偏大截断）。
+
+    0.1.50：旧实现「只扩不缩」——同一游戏的两个 depot 有同名文件时（Mistfall
+    Hunter 3282301/3282302 的 pak/ucas），后一个 depot 的文件比前一个**小**会
+    留下前一版的尾字节；UE 对 pak 做签名校验就报
+    "Pak chunk signature check failed!"。
+    """
     try:
         if not path.exists():
             with open(str(path), "wb") as f:
                 f.truncate(size)
-        elif path.stat().st_size < size:
+            return
+        if path.stat().st_size != size:
             with open(str(path), "r+b") as f:
                 f.truncate(size)
     except OSError:
@@ -421,12 +428,15 @@ def _shutdown_pool(pool):
 
 
 def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
-                   workers=8, verify_existing=True, limit=None, progress=None):
+                   workers=8, verify_existing=True, limit=None, progress=None,
+                   only_rels=None):
     """下载并组装一个 depot 的所有文件。
 
     :param progress: 可选回调 ``progress(event: dict)``；事件 type 见下：
         ``start`` / ``verified`` / ``verify_progress`` / ``chunk_ok`` /
         ``chunk_fail`` / ``done``。
+    :param only_rels: 可选，只处理这些相对路径（0.1.50 合并映射：同名文件被
+        后一个 depot 覆盖时，前一个 depot 不用下载那些文件）。
     :return: ``{ok, fail, bytes, present, total}``
     """
     # 命名要分清：aes_key = 32 字节 AES 密钥；_chunk_key() 是
@@ -448,12 +458,15 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
     file_count = 0
     sizes = {}
     empty_rels = set()          # 没有 chunk 的文件（0 字节等）：不会进 remaining，单独建
+    allow = None if only_rels is None else set(str(r) for r in only_rels)
     for idx, m in enumerate(mappings):
         if m["flags"] & 0x40:
             continue
         name = names[idx] if idx < len(names) else (m.get("filename") or "")
         rel = safe_relpath(name)
         if not rel:
+            continue
+        if allow is not None and rel not in allow:
             continue
         target = out / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -519,8 +532,9 @@ def download_depot(manifest_path, depot_key_hex, out_dir, depot_id=None,
     #     （不再先把 20 GB 造出来当全零再读一遍；实测 22.21 GB 7.7 s → ~0 s）；
     #   * 续传时文件已存在 → 照旧逐 chunk SHA1，跳过已完成的块；
     #   * 写盘前必须保证目标文件存在（write_at 是 O_WRONLY，只在兜底里 O_CREAT）。
-    need_ensure = empty_rels | {rel for _ch, rel in remaining}
-    for rel in sorted(need_ensure):
+    # 0.1.50：不只 remaining —— 本 depot 的**所有**文件都精确设 size（含 present
+    # 跳过与 empty_rels）；后一个 depot 的文件比前面同名文件小时要截掉前版尾字节。
+    for rel in sorted(set(sizes) | empty_rels):
         _ensure_size(out / rel, sizes.get(rel, 0))
 
     if not remaining:

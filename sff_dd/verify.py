@@ -72,11 +72,13 @@ def _plan_for(manifest_path, key_hex):
 
 
 def verify_depot(manifest_path, key_hex, depot_id, game_dir, repair=True,
-                 workers=8, progress=None):
+                 workers=8, progress=None, only_rels=None):
     """校验一个 depot（并可选修复）。返回 ``{checked, bad, repaired, failed, samples}``。
 
     :param key_hex: 该 depot 的 64 位 hex key（要解密文件名 + 修复时解密 chunk）
     :param game_dir: 游戏安装目录（``steamapps/common/<installdir>``）
+    :param only_rels: 可选，只校验这些相对路径（0.1.50 合并映射：被后面 depot
+        覆盖的同名文件归后面的 depot 校验，避免两个 depot 互相判坏）。
     """
     out = Path(game_dir)
     if len(key_hex or "") != 64:
@@ -91,6 +93,21 @@ def verify_depot(manifest_path, key_hex, depot_id, game_dir, repair=True,
                 pass
 
     plan, sizes = _plan_for(manifest_path, key_hex)
+    if only_rels is not None:
+        keep = set(str(r) for r in only_rels)
+        plan = [(ch, rel) for ch, rel in plan if rel in keep]
+        sizes = {rel: sz for rel, sz in sizes.items() if rel in keep}
+    # 0.1.50：修复前先把「比本 depot 期望大」的文件截断 —— 同名文件被另一个
+    # depot 覆盖时，_ensure_size 旧实现只扩不缩会留下前版尾字节（UE 报
+    # "Pak chunk signature check failed!"）。只截大不截小：偏小由 chunk 检查补。
+    if repair:
+        for rel, sz in sizes.items():
+            target = out / rel
+            try:
+                if target.is_file() and target.stat().st_size > sz:
+                    chunk_dl._ensure_size(target, sz)
+            except OSError:
+                pass
     total = len(plan)
     total_bytes = sum(int(ch.get("cb_original") or 0) for ch, _rel in plan)
     # 先告诉上层「总量」，队列页进度条立刻有底（bytesDone/bytesTotal）
@@ -173,6 +190,10 @@ def verify_depot(manifest_path, key_hex, depot_id, game_dir, repair=True,
 def verify_game(appid, steam_root, repair=True, workers=8, progress=None):
     """校验一个已安装游戏（其 ACF 里的全部 ``InstalledDepots``）+ 修复。
 
+    0.1.50：按 depot 顺序（sorted）**合并文件映射**（同名文件以后面的 depot
+    为准，与安装落盘顺序一致）；每个 depot 只校验/修复「最终归属它」的文件 ——
+    否则 CN/US 两套发行 depot 的同名 pak 会互相判坏、每轮修复重下几十 GB。
+
     :return: 汇总报告 ``{appid, game_dir, checked, bad, repaired, failed,
              depots: [...], seconds}``
     :raises RuntimeError: 找不到游戏目录 / ACF 没有 InstalledDepots
@@ -206,11 +227,14 @@ def verify_game(appid, steam_root, repair=True, workers=8, progress=None):
         "checked": 0, "bad": 0, "repaired": 0, "failed": 0,
     }
     t0 = time.time()
-    base_bytes = 0          # 已完成 depot 的字节数（跨 depot 累加，进度条不倒退）
+
+    # 0.1.50：先收集每个 depot 的 manifest 与文件集合，再按 depot 顺序合并映射
+    entries = []
     for depot_id, gid in sorted(depots.items()):
         manifest_path = find_manifest(steam_root, depot_id, gid)
         if manifest_path is None:
-            emit("[警告] depot {} gid {} 找不到 manifest（跳过）".format(depot_id, gid))
+            emit("[警告] depot {} gid {} 找不到 manifest（跳过）".format(
+                depot_id, gid))
             report["depots"].append({"depot": depot_id, "gid": gid,
                                      "error": "manifest missing"})
             continue
@@ -219,6 +243,35 @@ def verify_game(appid, steam_root, repair=True, workers=8, progress=None):
             emit("[警告] depot {} 缺 depot key（跳过）".format(depot_id))
             report["depots"].append({"depot": depot_id, "gid": gid,
                                      "error": "key missing"})
+            continue
+        try:
+            _plan, sizes = _plan_for(manifest_path, key_hex)
+        except Exception as exc:  # noqa: BLE001
+            emit("[警告] depot {} 读 manifest 失败（跳过）：{}".format(
+                depot_id, exc))
+            report["depots"].append({"depot": depot_id, "gid": gid,
+                                     "error": str(exc)})
+            continue
+        entries.append({"depot": depot_id, "gid": gid,
+                        "manifest": manifest_path, "key": key_hex,
+                        "rels": set(sizes)})
+
+    winner = {}
+    for ent in entries:
+        for rel in ent["rels"]:
+            winner[rel] = ent["depot"]
+
+    base_bytes = 0          # 已完成 depot 的字节数（跨 depot 累加，进度条不倒退）
+    for ent in entries:
+        depot_id = ent["depot"]
+        gid = ent["gid"]
+        only = {rel for rel in ent["rels"] if winner.get(rel) == depot_id}
+        if not only:
+            emit("== depot {} (gid {}) == 全部文件被后面的 depot 覆盖，跳过".format(
+                depot_id, gid))
+            report["depots"].append({"depot": depot_id, "gid": gid,
+                                     "checked": 0, "bad": 0, "repaired": 0,
+                                     "failed": 0, "skipped": "shadowed"})
             continue
         emit("== depot {} (gid {}) ==".format(depot_id, gid))
 
@@ -231,8 +284,9 @@ def verify_game(appid, steam_root, repair=True, workers=8, progress=None):
                 ev["bytes_total"] = _base + int(ev.get("bytes_total") or 0)
             emit(ev)
 
-        r = verify_depot(manifest_path, key_hex, depot_id, game_dir,
-                         repair=repair, workers=workers, progress=dep_progress)
+        r = verify_depot(ent["manifest"], ent["key"], depot_id, game_dir,
+                         repair=repair, workers=workers, progress=dep_progress,
+                         only_rels=only)
         base_bytes += int(r.get("bytes_total") or 0)
         r["depot"] = depot_id
         r["gid"] = gid

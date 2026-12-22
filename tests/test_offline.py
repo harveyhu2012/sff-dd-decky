@@ -2114,6 +2114,49 @@ class ChunkDlTest(unittest.TestCase):
         self.assertIsNone(chunk_dl.safe_relpath("../evil"))
         self.assertIsNone(chunk_dl.safe_relpath(""))
 
+    def test_ensure_size_shrinks_and_grows(self):
+        """0.1.50：_ensure_size 精确设大小（旧实现只扩不缩 → 残留前版尾字节）。"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "a.bin"
+            p.write_bytes(b"x" * 100)
+            chunk_dl._ensure_size(p, 10)
+            self.assertEqual(p.stat().st_size, 10)
+            chunk_dl._ensure_size(p, 50)
+            self.assertEqual(p.stat().st_size, 50)
+            chunk_dl._ensure_size(p, 50)
+            self.assertEqual(p.stat().st_size, 50)
+
+    def test_download_depot_truncates_oversize_tail(self):
+        """0.1.50：同名文件已存在且比本 depot 大（前一个 depot 写的）→ 尾字节截掉。"""
+        plain = b"p" * 256
+        blob = _make_manifest_one_chunk(1, 2, "a.bin", plain)
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            out.mkdir()
+            (out / "a.bin").write_bytes(plain + b"T" * 100)
+            result = chunk_dl.download_depot(mp, "00" * 32, out)
+            self.assertEqual(result["present"], 1)
+            self.assertEqual((out / "a.bin").stat().st_size, 256)
+            self.assertEqual((out / "a.bin").read_bytes(), plain)
+
+    def test_download_depot_only_rels(self):
+        """0.1.50：only_rels 只处理指定文件（合并映射跳过被覆盖的同名文件）。"""
+        plain = b"z" * 128
+        blob = _make_manifest_shared_chunk(1, 2, ["a.bin", "b.bin"], plain)
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "1_2.manifest"
+            mp.write_bytes(blob)
+            out = Path(td) / "out"
+            with mock.patch.object(chunk_dl.cdn, "fetch_chunk",
+                                   return_value=plain):
+                result = chunk_dl.download_depot(mp, "00" * 32, out,
+                                                 only_rels={"a.bin"})
+            self.assertEqual(result["ok"], 1)
+            self.assertTrue((out / "a.bin").is_file())
+            self.assertFalse((out / "b.bin").exists())
+
     def test_download_depot_plain_chunk(self):
         plain = b"x" * 1024
         blob = _make_manifest_one_chunk(1, 2, "Game.exe", plain)
@@ -2414,6 +2457,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(results["2"]["ok"], 1)
         self.assertEqual(len(called), 1)
         self.assertTrue(called[0].endswith("2_2.manifest"))
+
+    def test_download_all_merged_mapping_passes_only_rels(self):
+        """0.1.50：按 depot 顺序合并映射 → 前面 depot 被同名覆盖的文件不再下。"""
+        p1, p2 = b"a" * 64, b"b" * 128
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td) / "stage"
+            stage.mkdir()
+            (stage / "1_1.manifest").write_bytes(
+                _make_manifest_one_chunk(1, 1, "same.bin", p1))
+            (stage / "2_2.manifest").write_bytes(
+                _make_manifest_one_chunk(2, 2, "same.bin", p2))
+            plan = {"depots": {
+                "1": {"key": "00" * 32, "manifest": "1_1.manifest"},
+                "2": {"key": "11" * 32, "manifest": "2_2.manifest"}}}
+            seen = {}
+
+            def fake_dl(manifest_path, key, out_dir, **kw):
+                seen[Path(str(manifest_path)).name] = kw.get("only_rels")
+                return {"ok": 1, "fail": 0, "bytes": 1, "present": 0,
+                        "total": 1}
+
+            with mock.patch.object(pipeline.chunk_dl, "download_depot",
+                                   side_effect=fake_dl):
+                pipeline.download_all(plan, stage, Path(td) / "out")
+        self.assertEqual(seen["1_1.manifest"], set())
+        self.assertEqual(seen["2_2.manifest"], {"same.bin"})
 
     def test_all_depots_missing_key_raises_clear_error(self):
         """0.1.39：全部 depot 缺 key → 直接报「所有 depot 缺 depot key」。
@@ -3202,6 +3271,45 @@ class VerifyTest(unittest.TestCase):
             starts = [e for e in events
                       if isinstance(e, dict) and e.get("type") == "verify_start"]
             self.assertEqual([s["bytes"] for s in starts], [0, 100])
+
+    def test_verify_depot_truncates_oversize_tail(self):
+        """0.1.50：文件比本 depot 期望大（前版尾字节）→ 修复时截断，chunk 仍通过。"""
+        plain = b"v" * 300
+        with tempfile.TemporaryDirectory() as td:
+            mp = self._manifest(td, plain)
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "a.bin").write_bytes(plain + b"Z" * 100)
+            r = verify.verify_depot(mp, self.KEY, "1", game, repair=True)
+            self.assertEqual(r["bad"], 0)
+            self.assertEqual((game / "a.bin").stat().st_size, 300)
+
+    def test_verify_game_merged_mapping_skips_shadowed(self):
+        """0.1.50：同名文件以后面的 depot 为准；前面 depot 不再校验它。"""
+        p1, p2 = b"a" * 100, b"b" * 200
+        with tempfile.TemporaryDirectory() as td:
+            m1 = Path(td) / "1_1.manifest"
+            m1.write_bytes(_make_manifest_one_chunk(1, 1, "same.bin", p1))
+            m2 = Path(td) / "2_2.manifest"
+            m2.write_bytes(_make_manifest_one_chunk(2, 2, "same.bin", p2))
+            game = Path(td) / "game"
+            game.mkdir()
+            (game / "same.bin").write_bytes(p2)
+            with mock.patch.object(
+                    verify, "find_manifest",
+                    side_effect=lambda root, d, g: m1 if str(d) == "1" else m2), \
+                    mock.patch.object(verify.library, "describe",
+                                      return_value={"game_dir": str(game)}), \
+                    mock.patch.object(verify.library, "list_acf_depots",
+                                      return_value={"1": "1", "2": "2"}), \
+                    mock.patch.object(verify.depotkeys, "get_keys",
+                                      return_value={"1": self.KEY,
+                                                    "2": self.KEY}):
+                r = verify.verify_game("100", td, repair=False)
+            self.assertEqual(r["checked"], 1)
+            self.assertEqual(r["bad"], 0)
+            self.assertTrue(any(x.get("skipped") == "shadowed"
+                                for x in r["depots"]))
 
 
 if __name__ == "__main__":
