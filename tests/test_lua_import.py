@@ -699,5 +699,75 @@ class PausedCancelRpcTest(unittest.TestCase):
             spy.assert_called_once_with("1145360")
 
 
+class WorkDirPruneTest(unittest.TestCase):
+    """0.1.38：安装失败只清「纯空壳」的 work 目录，有下载数据的保留（可续传）。"""
+
+    def test_prune_removes_empty_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "work" / "2786681"
+            (p / "stage").mkdir(parents=True)
+            (p / "out").mkdir()
+            self.assertTrue(main._prune_empty_work_dir(str(p)))
+            self.assertFalse(p.exists())
+
+    def test_prune_keeps_non_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "work" / "123"
+            (p / "out").mkdir(parents=True)
+            (p / "out" / "a.bin").write_bytes(b"x")
+            self.assertFalse(main._prune_empty_work_dir(str(p)))
+            self.assertTrue((p / "out" / "a.bin").is_file())
+
+    def test_prune_missing_dir_returns_false(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(
+                main._prune_empty_work_dir(str(Path(td) / "nope")))
+
+    def test_install_failure_prunes_empty_work(self):
+        """pipeline 报错且 work 里啥都没下 → 空壳目录被删。"""
+        class BoomPipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                raise RuntimeError("no depot")
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            job = _FakeJob("2786681")
+            with mock.patch.object(main, "pipeline", BoomPipeline), \
+                    mock.patch.object(main, "load_settings", return_value={}), \
+                    mock.patch.object(main, "resolve_workers", return_value=4), \
+                    mock.patch.object(main, "_appinfo_needs_lua",
+                                      return_value=False), \
+                    mock.patch.object(main, "install_work_dir",
+                                      side_effect=lambda a: str(work / str(a))):
+                with self.assertRaises(RuntimeError):
+                    main._run_install_job(job, "2786681")
+            self.assertFalse((work / "2786681").exists())
+
+    def test_install_failure_keeps_partial_work(self):
+        """失败前已下载了部分文件 → 目录保留（下次 verify 续传）。"""
+        class HalfPipeline(object):
+            @staticmethod
+            def run(appid, work_dir, **kwargs):
+                out = Path(work_dir) / "out"
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "part.bin").write_bytes(b"y")
+                raise RuntimeError("network")
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            job = _FakeJob("2786682")
+            with mock.patch.object(main, "pipeline", HalfPipeline), \
+                    mock.patch.object(main, "load_settings", return_value={}), \
+                    mock.patch.object(main, "resolve_workers", return_value=4), \
+                    mock.patch.object(main, "_appinfo_needs_lua",
+                                      return_value=False), \
+                    mock.patch.object(main, "install_work_dir",
+                                      side_effect=lambda a: str(work / str(a))):
+                with self.assertRaises(RuntimeError):
+                    main._run_install_job(job, "2786682")
+            self.assertTrue((work / "2786682" / "out" / "part.bin").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

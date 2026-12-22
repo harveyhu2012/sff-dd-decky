@@ -1179,6 +1179,46 @@ def _cleanup_install_work(appid):
     return False
 
 
+def _dir_has_files(path):
+    """目录树里是否存在任何文件（短路：发现第一个文件立刻返回 True）。
+
+    不做全树统计 —— 已下载的目录（上千个 chunk 文件）只要撞到第一个文件
+    就停，避免取消/失败收尾时遍历整棵目录树。
+    """
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        return True
+                    if (entry.is_dir(follow_symlinks=False)
+                            and _dir_has_files(entry.path)):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _prune_empty_work_dir(path):
+    """0.1.38：任务失败收尾 —— ``<work>/<appid>`` 里没有任何文件就删掉空壳。
+
+    有部分下载数据的目录**保留**（下次 verify 可续传）；只删纯空目录
+    （如误输入 appid 在准备阶段就失败，只剩 ``os.makedirs`` 造的空壳）。
+    返回是否删除了目录。
+    """
+    if not path or not os.path.isdir(path):
+        return False
+    if _dir_has_files(path):
+        return False
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+        return True
+    except OSError:
+        return False
+
+
 def _cancel_cleanup_for_restored(job):
     """0.1.37：重启恢复出来的任务被「取消」时调用（只清安装任务的下载缓存）。"""
     if getattr(job, "kind", "") == "install":
@@ -1919,6 +1959,12 @@ def _run_install_job(job, appid):
                                    "\n".join(tail[-20:]))
         except Exception:
             pass
+        # 0.1.38：失败时清掉纯空壳的 work 目录（有下载数据的保留，便于续传）
+        try:
+            if _prune_empty_work_dir(work_dir):
+                job.log("[清理] 已删除空的 work 目录：{}".format(work_dir))
+        except Exception:
+            pass
         raise
     # 缺 key 被跳过的 depot 也提示到日志（安装成功时）
     try:
@@ -1971,6 +2017,11 @@ def _run_install_job(job, appid):
             job.log("[警告] DLC {} 安装失败：{}".format(dlc_id, exc))
             decky.logger.warning("[安装 %s] DLC %s 安装失败：%s",
                                  appid, dlc_id, exc)
+            # 0.1.38：DLC 失败同样清掉空壳 work 目录
+            try:
+                _prune_empty_work_dir(install_work_dir(dlc_id))
+            except Exception:
+                pass
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
     lines = (report.describe()
