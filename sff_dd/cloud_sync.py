@@ -60,6 +60,8 @@ __all__ = [
     "steam_owned_state", "read_remote_manifest",
     "list_local_save_dirs", "installed_appids", "read_remotecache",
     "resolve_local_files", "ufs_root_addpaths",
+    "refresh_ufs_root_addpaths", "set_override_cache_file",
+    "missing_override_appids",
     "is_game_appid",
     "make_client",
 ]
@@ -764,32 +766,66 @@ _UFS_OVERRIDE_CACHE = {}
 _UFS_OVERRIDE_TTL = 3600.0
 _UFS_OVERRIDE_RETRY_TTL = 60.0
 
+# 0.1.48：addpath 结果落盘（main.py 在引擎加载后 set_override_cache_file）；
+# 扫描存档路径（resolve_local_files / scan_local_saves / build_overview）默认
+# **只读缓存、不联网** —— 0.1.46/0.1.47 是每个 Auto-Cloud 游戏现拉 AppInfo
+# （3~7 秒/次），打开「存档同步」页要 12 秒，退出那一拍容易拿不到 → 扫到 0 个。
+_OVERRIDE_DISK_FILE = ""
+_OVERRIDE_DISK = None          # {appid: {root_num: addpath}}（惰性读入）
 
-def ufs_root_addpaths(appid):
-    """AppInfo ``ufs.rootoverrides``（Windows 条目）→ ``{root_num: addpath}``。
 
-    实机例子（Alabaster Dawn 3110760）::
+def set_override_cache_file(path):
+    """设置 addpath 磁盘缓存文件路径（main.py 在引擎加载后调用）。"""
+    global _OVERRIDE_DISK_FILE, _OVERRIDE_DISK
+    _OVERRIDE_DISK_FILE = str(path or "")
+    _OVERRIDE_DISK = None
 
-        "ufs": {"rootoverrides": {"0": {"root": "WinAppDataLocal",
-                "useinstead": "WinAppDataLocal", "os": "Windows",
-                "addpath": "Alabaster Dawn/Saves/"}}}
 
-    remotecache.vdf 里 rel = ``Default/System.save``（root=3），但真实文件在
-    ``AppData/Local/Alabaster Dawn/Saves/Default/System.save`` —— 少了 addpath
-    这一层就找不到存档（0.1.45 前 3110760 扫到 0 个文件 → 被自动同步跳过）。
+def _disk_overrides():
+    """读入 addpath 磁盘缓存（只读一次；文件缺失/损坏返回 {}）。"""
+    global _OVERRIDE_DISK
+    if _OVERRIDE_DISK is not None:
+        return _OVERRIDE_DISK
+    data = {}
+    if _OVERRIDE_DISK_FILE:
+        try:
+            with open(_OVERRIDE_DISK_FILE, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            obj = json.loads(raw) if raw.strip() else {}
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(v, dict):
+                        data[str(k)] = {str(r): str(p) for r, p in v.items()
+                                        if p}
+        except Exception:
+            data = {}
+    _OVERRIDE_DISK = data
+    return data
 
-    0.1.47：root 名字比较不区分大小写；AppInfo 失败只缓存 60 秒（下次重试），
-    成功结果缓存 1 小时。
-    """
-    appid = str(appid)
-    now = time.time()
-    cached = _UFS_OVERRIDE_CACHE.get(appid)
-    if cached is not None:
-        ttl = _UFS_OVERRIDE_TTL if cached[2] else _UFS_OVERRIDE_RETRY_TTL
-        if now - cached[0] < ttl:
-            return cached[1]
+
+def _save_disk_override(appid, data):
+    """把一个 appid 的 addpath 写进磁盘缓存（原子写；失败忽略）。"""
+    global _OVERRIDE_DISK
+    if not _OVERRIDE_DISK_FILE:
+        return
+    cur = dict(_disk_overrides())
+    cur[str(appid)] = dict(data or {})
+    tmp = _OVERRIDE_DISK_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cur, fh, ensure_ascii=False)
+        os.replace(tmp, _OVERRIDE_DISK_FILE)
+        _OVERRIDE_DISK = cur
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _fetch_ufs_overrides(appid):
+    """联网拉 AppInfo 的 ``ufs.rootoverrides`` → ``({root_num: addpath}, ok)``。"""
     out = {}
-    ok = False
     try:
         from . import appinfo as _appinfo
         info = _appinfo.fetch_info(appid) or {}
@@ -805,12 +841,124 @@ def ufs_root_addpaths(appid):
             rid = _UFS_ROOT_IDS.get(name, "")
             if rid and addpath:
                 out[rid] = addpath
-        ok = True
+        return out, True
     except Exception:
-        out = {}
-        ok = False
-    _UFS_OVERRIDE_CACHE[appid] = (now, out, ok)
+        return {}, False
+
+
+def ufs_root_addpaths(appid, allow_fetch=False):
+    """AppInfo ``ufs.rootoverrides``（Windows 条目）→ ``{root_num: addpath}``。
+
+    实机例子（Alabaster Dawn 3110760）::
+
+        "ufs": {"rootoverrides": {"0": {"root": "WinAppDataLocal",
+                "useinstead": "WinAppDataLocal", "os": "Windows",
+                "addpath": "Alabaster Dawn/Saves/"}}}
+
+    remotecache.vdf 里 rel = ``Default/System.save``（root=3），但真实文件在
+    ``AppData/Local/Alabaster Dawn/Saves/Default/System.save`` —— 少了 addpath
+    这一层就找不到存档（0.1.45 前 3110760 扫到 0 个文件 → 被自动同步跳过）。
+
+    0.1.47：root 名字比较不区分大小写；AppInfo 失败只缓存 60 秒（下次重试），
+    成功结果缓存 1 小时。
+
+    0.1.48：默认 ``allow_fetch=False`` —— **扫描存档路径不联网**，只读内存 /
+    磁盘缓存；需要联网的地方显式用 ``allow_fetch=True`` 或
+    :func:`refresh_ufs_root_addpaths`。
+
+    磁盘缓存里「查过但没有 addpath」记成空 dict（``appid in disk`` 即视为
+    已查过），避免普通游戏每次扫描都重新联网查 AppInfo。
+    """
+    appid = str(appid)
+    now = time.time()
+    cached = _UFS_OVERRIDE_CACHE.get(appid)
+    if cached is not None:
+        ttl = _UFS_OVERRIDE_TTL if cached[2] else _UFS_OVERRIDE_RETRY_TTL
+        if now - cached[0] < ttl:
+            return cached[1]
+    disk_all = _disk_overrides()
+    if appid in disk_all:
+        data = dict(disk_all.get(appid) or {})
+        _UFS_OVERRIDE_CACHE[appid] = (now, data, True)
+        return data
+    if not allow_fetch:
+        return {}
+    data, ok = _fetch_ufs_overrides(appid)
+    _UFS_OVERRIDE_CACHE[appid] = (now, data, ok)
+    if ok:
+        _save_disk_override(appid, data)      # 空结果也落盘（标记已查过）
+    return data
+
+
+def refresh_ufs_root_addpaths(appid):
+    """强制尝试联网刷新 addpath（绕过失败缓存）；成功写内存 + 磁盘。
+
+    调用点（0.1.48）：安装完成后拉取 / 云端同步任务 / 退出后自动上传 /
+    自动拉取扫描 / 打开存档同步页时的预热。
+    """
+    appid = str(appid)
+    cached = _UFS_OVERRIDE_CACHE.get(appid)
+    if cached is not None and cached[2]:
+        return cached[1]
+    data, ok = _fetch_ufs_overrides(appid)
+    _UFS_OVERRIDE_CACHE[appid] = (time.time(), data, ok)
+    if ok:
+        _save_disk_override(appid, data)      # 空结果也落盘（标记已查过）
+    return data
+
+
+def _autocloud_appids(steam_root):
+    """有 Auto-Cloud 痕迹（``remotecache.vdf`` 里 root != 0）的 ``{账号: [appid]}``。
+
+    0.1.48：addpath 只对 Auto-Cloud 游戏有意义，用它挑「需要预热 addpath」的候选。
+    """
+    out = {}
+    for acc in account_ids(steam_root):
+        acc_dir = Path(str(steam_root)) / "userdata" / str(acc)
+        try:
+            children = sorted(acc_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        games = []
+        for c in children:
+            if not c.is_dir() or not is_game_appid(c.name):
+                continue
+            try:
+                entries = read_remotecache(steam_root, acc, c.name)
+            except Exception:
+                entries = []
+            if any(e.get("root") not in ("0", "") for e in entries):
+                games.append(c.name)
+        if games:
+            out[str(acc)] = games
     return out
+
+
+def missing_override_appids(steam_root):
+    """0.1.48：本机已安装、有 Auto-Cloud 痕迹、但 addpath 还没查过的 appid 列表。
+
+    供 main.py 在「打开存档同步页 / 自动拉取扫描」前做一次预热：联网一次后
+    结果（含空结果）落盘，之后扫描路径只读缓存、不再打 AppInfo。
+    """
+    try:
+        installed = installed_appids(steam_root) or set()
+    except Exception:
+        installed = set()
+    if not installed:
+        return []
+    disk = _disk_overrides()
+    missing = []
+    seen = set()
+    for _acc, games in _autocloud_appids(steam_root).items():
+        for appid in games:
+            if appid in seen or appid not in installed:
+                continue
+            seen.add(appid)
+            cached = _UFS_OVERRIDE_CACHE.get(appid)
+            if appid in disk or (cached is not None and cached[2]):
+                continue
+            missing.append(appid)
+    return sorted(missing)
 
 
 def _pfx_user_names(steam_root, appid):

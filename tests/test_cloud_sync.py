@@ -16,6 +16,7 @@
 """
 
 import http.server
+import json
 import os
 import sys
 import tempfile
@@ -1345,10 +1346,13 @@ class UfsRootOverrideTest(unittest.TestCase):
     )
 
     def setUp(self):
+        self._orig_file = cloud_sync._OVERRIDE_DISK_FILE
         cloud_sync._UFS_OVERRIDE_CACHE.clear()
+        cloud_sync.set_override_cache_file("")
 
     def tearDown(self):
         cloud_sync._UFS_OVERRIDE_CACHE.clear()
+        cloud_sync.set_override_cache_file(self._orig_file)
 
     def test_addpath_finds_local_save(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1364,13 +1368,23 @@ class UfsRootOverrideTest(unittest.TestCase):
                 "root": "WinAppDataLocal", "useinstead": "WinAppDataLocal",
                 "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
             with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+                # 0.1.48：扫描路径默认不联网 → 先刷新 addpath 缓存
+                cloud_sync.refresh_ufs_root_addpaths("3110760")
                 files = cloud_sync.resolve_local_files(td, "acc", "3110760")
             self.assertEqual(files.get("Default/System.save"), save)
 
     def test_no_appinfo_returns_empty_overrides(self):
         with mock.patch("sff_dd.appinfo.fetch_info",
                         side_effect=RuntimeError("offline")):
-            self.assertEqual(cloud_sync.ufs_root_addpaths("3110760"), {})
+            self.assertEqual(
+                cloud_sync.ufs_root_addpaths("3110760", allow_fetch=True), {})
+
+    def test_allow_fetch_false_does_not_call_appinfo(self):
+        """0.1.48：扫描路径默认不联网 —— 没缓存时直接返回 {}、不写缓存。"""
+        with mock.patch("sff_dd.appinfo.fetch_info",
+                        side_effect=AssertionError("不应联网")):
+            self.assertEqual(cloud_sync.ufs_root_addpaths("999010"), {})
+        self.assertNotIn("999010", cloud_sync._UFS_OVERRIDE_CACHE)
 
     def test_root_name_case_insensitive(self):
         """0.1.47：root/useinstead 名字比较不区分大小写（对齐 CloudRedirect 的 _stricmp）。"""
@@ -1378,22 +1392,24 @@ class UfsRootOverrideTest(unittest.TestCase):
             "root": "WinAppDataRoaming", "useinstead": "winappdataroaming",
             "addpath": "SomeGame/Saves/", "os": "windows"}}}}
         with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
-            got = cloud_sync.ufs_root_addpaths("999002")
+            got = cloud_sync.ufs_root_addpaths("999002", allow_fetch=True)
         self.assertEqual(got, {"4": "SomeGame/Saves"})
 
     def test_unknown_root_name_ignored(self):
         info = {"ufs": {"rootoverrides": {"0": {
             "root": "WinSomethingElse", "addpath": "X/", "os": "Windows"}}}}
         with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
-            self.assertEqual(cloud_sync.ufs_root_addpaths("999003"), {})
+            self.assertEqual(
+                cloud_sync.ufs_root_addpaths("999003", allow_fetch=True), {})
 
     def test_wincommonappdata_mapped(self):
         info = {"ufs": {"rootoverrides": {"0": {
             "root": "WinCommonAppData", "addpath": "CommonSaves/",
             "os": "Windows"}}}}
         with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
-            self.assertEqual(cloud_sync.ufs_root_addpaths("999004"),
-                             {"10": "CommonSaves"})
+            self.assertEqual(
+                cloud_sync.ufs_root_addpaths("999004", allow_fetch=True),
+                {"10": "CommonSaves"})
 
     def test_failure_retries_after_short_ttl(self):
         """0.1.47：AppInfo 失败只缓存 60 秒 —— TTL 过期后再调会重试并成功。"""
@@ -1408,14 +1424,71 @@ class UfsRootOverrideTest(unittest.TestCase):
                 "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
 
         with mock.patch("sff_dd.appinfo.fetch_info", side_effect=fake_fetch):
-            self.assertEqual(cloud_sync.ufs_root_addpaths("999005"), {})
+            self.assertEqual(
+                cloud_sync.ufs_root_addpaths("999005", allow_fetch=True), {})
             ts, data, ok = cloud_sync._UFS_OVERRIDE_CACHE["999005"]
             self.assertFalse(ok)
             # 把失败缓存时间往前拨 61 秒（模拟 60 秒重试 TTL 过期）
             cloud_sync._UFS_OVERRIDE_CACHE["999005"] = (ts - 61.0, data, ok)
-            got = cloud_sync.ufs_root_addpaths("999005")
+            got = cloud_sync.ufs_root_addpaths("999005", allow_fetch=True)
         self.assertEqual(got, {"3": "Alabaster Dawn/Saves"})
         self.assertEqual(len(calls), 2)
+
+    def test_empty_result_cached_on_disk(self):
+        """0.1.48：查过但没有 addpath 也落盘（空 dict），下次扫描不再联网。"""
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = str(Path(td) / "ufs_rootoverrides.json")
+            cloud_sync.set_override_cache_file(cache_file)
+            info = {"ufs": {"rootoverrides": {}}}
+            with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+                self.assertEqual(
+                    cloud_sync.refresh_ufs_root_addpaths("999012"), {})
+            cloud_sync._UFS_OVERRIDE_CACHE.clear()
+            cloud_sync._OVERRIDE_DISK = None
+            with mock.patch("sff_dd.appinfo.fetch_info",
+                            side_effect=AssertionError("不应联网")):
+                self.assertEqual(cloud_sync.ufs_root_addpaths("999012"), {})
+            self.assertIn("999012", json.loads(
+                Path(cache_file).read_text(encoding="utf-8")))
+
+    def test_disk_cache_survives_memory_clear(self):
+        """0.1.48：addpath 落盘 —— 清内存缓存（模拟插件重启）后仍能命中、不联网。"""
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = str(Path(td) / "ufs_rootoverrides.json")
+            cloud_sync.set_override_cache_file(cache_file)
+            info = {"ufs": {"rootoverrides": {"0": {
+                "root": "WinAppDataLocal", "useinstead": "WinAppDataLocal",
+                "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
+            with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+                cloud_sync.refresh_ufs_root_addpaths("999013")
+            cloud_sync._UFS_OVERRIDE_CACHE.clear()
+            cloud_sync._OVERRIDE_DISK = None
+            with mock.patch("sff_dd.appinfo.fetch_info",
+                            side_effect=AssertionError("不应联网")):
+                got = cloud_sync.ufs_root_addpaths("999013")
+            self.assertEqual(got, {"3": "Alabaster Dawn/Saves"})
+
+    def test_missing_override_appids_lists_autocloud_installed(self):
+        """0.1.48：预热候选 = 已安装 + Auto-Cloud（root != 0）+ addpath 未查过。"""
+        with tempfile.TemporaryDirectory() as td:
+            sa = Path(td) / "steamapps"
+            sa.mkdir(parents=True)
+            (sa / "appmanifest_3110760.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"3110760"\n'
+                '\t"name"\t\t"Alabaster Dawn"\n}\n', encoding="utf-8")
+            # account_ids 只认纯数字账号目录
+            rc = (Path(td) / "userdata" / "1741611280" / "3110760"
+                  / "remotecache.vdf")
+            rc.parent.mkdir(parents=True)
+            rc.write_text(self.VDF, encoding="utf-8")
+            self.assertEqual(cloud_sync.missing_override_appids(td),
+                             ["3110760"])
+            info = {"ufs": {"rootoverrides": {"0": {
+                "root": "WinAppDataLocal",
+                "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
+            with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+                cloud_sync.refresh_ufs_root_addpaths("3110760")
+            self.assertEqual(cloud_sync.missing_override_appids(td), [])
 
 
 class PerfHelpersTest(unittest.TestCase):

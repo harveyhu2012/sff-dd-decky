@@ -12,6 +12,7 @@
 
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -66,6 +67,7 @@ class PullAfterInstallTest(_Base):
 
         fake_cs = types.SimpleNamespace(
             cloudredirect_status=lambda: {"enabled": False},
+            refresh_ufs_root_addpaths=lambda a: {},
             read_remote_manifest=lambda c, a, p: (
                 (manifest or {}).get("uploaded_at", 0), manifest),
             scan_local_saves=lambda *a, **k: {
@@ -133,6 +135,8 @@ class AutoPullScanTest(_Base):
             read_remote_manifest=lambda client, account, appid: manifests[appid],
             scan_local_saves=lambda *a, **k: {},
             compare_save=lambda lf, rf, m: {"state": compare_state},
+            missing_override_appids=lambda root: [],
+            refresh_ufs_root_addpaths=lambda a: {},
         )
 
         def fake_submit(account, appid, op, auto=True):
@@ -173,6 +177,7 @@ class AutoPullScanTest(_Base):
             read_remote_manifest=lambda client, account, appid: manifests[appid],
             scan_local_saves=lambda *a, **k: {},
             compare_save=lambda lf, rf, m: {"state": "remote_newer"},
+            missing_override_appids=lambda root: [],
         )
 
         def fake_submit(account, appid, op, auto=True):
@@ -198,6 +203,7 @@ class UploadAfterExitInstalledTest(_Base):
         submitted = []
         fake_cs = types.SimpleNamespace(
             installed_appids=lambda root: set(installed),
+            refresh_ufs_root_addpaths=lambda a: {},
             scan_local_saves=lambda *a, **k: {"acc": {"620": {"files": []}}},
             read_remote_manifest=lambda c, a, p: (0, None),
             compare_save=lambda lf, rf, m: {"state": state},
@@ -223,6 +229,117 @@ class UploadAfterExitInstalledTest(_Base):
         got, submitted = self._run(installed={"620"})
         self.assertTrue(got)
         self.assertEqual(submitted, [("acc", "620", "upload")])
+
+
+class RunningGamesCacheTest(_Base):
+    """0.1.48：console_log 的 (size, mtime) 没变 → 复用上次结果（不重读 / 不扫 /proc）。"""
+
+    def setUp(self):
+        super().setUp()
+        main._CLOUD_RUNNING_STATE.clear()
+
+    def tearDown(self):
+        main._CLOUD_RUNNING_STATE.clear()
+        super().tearDown()
+
+    def test_same_stat_reuses_cached_result(self):
+        calls = []
+
+        def fake_running(console_log=None):
+            calls.append(console_log)
+            return {"3110760"}
+
+        fake_cs = types.SimpleNamespace(running_game_appids=fake_running)
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "logs" / "console_log.txt"
+            log.parent.mkdir(parents=True)
+            log.write_text("Game process added : AppID 3110760\n")
+            with mock.patch.object(main, "cloud_sync", fake_cs):
+                first = main._cloud_running_games(td)
+                second = main._cloud_running_games(td)
+        self.assertEqual(first, {"3110760"})
+        self.assertEqual(second, {"3110760"})
+        self.assertEqual(len(calls), 1)
+
+    def test_stat_change_triggers_rescan(self):
+        calls = []
+
+        def fake_running(console_log=None):
+            calls.append(console_log)
+            return set()
+
+        fake_cs = types.SimpleNamespace(running_game_appids=fake_running)
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "logs" / "console_log.txt"
+            log.parent.mkdir(parents=True)
+            log.write_text("a\n")
+            with mock.patch.object(main, "cloud_sync", fake_cs):
+                main._cloud_running_games(td)
+                log.write_text("a\nGame process removed : AppID 3110760\n")
+                main._cloud_running_games(td)
+        self.assertEqual(len(calls), 2)
+
+
+class WatchdogPendingUploadTest(_Base):
+    """0.1.48：退出那一拍扫不到存档 → 记 state.pending_upload，下一跳继续重试。"""
+
+    CONF = {"url": "https://dav.example.com", "username": "u",
+            "auto_sync": True}
+
+    def _tick(self, *, running, uploaded, local_saves):
+        calls = []
+
+        def fake_upload(steam_root, client, account, appid):
+            calls.append((account, appid))
+            return uploaded
+
+        fake_cs = types.SimpleNamespace(
+            cloudredirect_status=lambda: {"enabled": False},
+            account_ids=lambda root: ["acc"],
+            scan_local_saves=lambda *a, **k: local_saves,
+            installed_appids=lambda root: {"3110760"},
+            missing_override_appids=lambda root: [],
+            refresh_ufs_root_addpaths=lambda a: {},
+        )
+        with mock.patch.object(main, "_ensure_engine", return_value=True), \
+                mock.patch.object(main, "cloud_sync", fake_cs), \
+                mock.patch.object(main, "_cloud_conf", return_value=self.CONF), \
+                mock.patch.object(main, "detect_steam_root", return_value="/steam"), \
+                mock.patch.object(main, "detect_sls_dir", return_value="/sls"), \
+                mock.patch.object(main, "_cloud_running_games",
+                                  return_value=set(running)), \
+                mock.patch.object(main, "_cloud_client", return_value=object()), \
+                mock.patch.object(main, "_cloud_owned_map",
+                                  return_value={"3110760": False}), \
+                mock.patch.object(main, "_cloud_force_appids",
+                                  return_value=set()), \
+                mock.patch.object(main, "_cloud_auto_upload_after_exit",
+                                  side_effect=fake_upload):
+            main._cloud_watchdog_tick()
+        return calls
+
+    def test_pending_retry_until_uploaded(self):
+        main._save_cloud_state({"running": ["3110760"],
+                                "last_pull_scan": time.time()})
+        calls = self._tick(running=set(), uploaded=False, local_saves={})
+        self.assertEqual(calls, [("acc", "3110760")])
+        st = main._load_cloud_state()
+        self.assertEqual(st["pending_upload"]["3110760"]["tries"], 1)
+        # 下一跳（没有新的退出事件）→ 从 pending 重试，这次成功
+        calls = self._tick(running=set(), uploaded=True, local_saves={})
+        self.assertEqual(calls, [("acc", "3110760")])
+        st = main._load_cloud_state()
+        self.assertNotIn("pending_upload", st)
+
+    def test_local_files_present_but_not_uploaded_clears_pending(self):
+        """本地有存档但状态判定不上传（如 remote_newer）→ 不保留 pending。"""
+        main._save_cloud_state({"running": ["3110760"],
+                                "last_pull_scan": time.time()})
+        calls = self._tick(running=set(), uploaded=False,
+                           local_saves={"acc": {"3110760": {"files": []}}})
+        self.assertEqual(calls, [("acc", "3110760")])
+        st = main._load_cloud_state()
+        self.assertNotIn("pending_upload", st)
 
 
 if __name__ == "__main__":

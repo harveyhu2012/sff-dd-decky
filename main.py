@@ -100,6 +100,12 @@ def _ensure_engine():
             except Exception:
                 pass
             _apply_saved_cdn_host()
+            # 0.1.48：addpath 磁盘缓存文件（扫描存档只读它，不联网）
+            try:
+                cloud_sync.set_override_cache_file(os.path.join(
+                    decky.DECKY_PLUGIN_RUNTIME_DIR, "ufs_rootoverrides.json"))
+            except Exception:
+                pass
             return True
         except Exception as _exc:
             import traceback as _tb
@@ -1351,7 +1357,7 @@ def _cloud_client():
 # ---- 自动同步状态文件（runtime/cloud_sync_state.json）：running / last / last_pull_scan ----
 
 _CLOUD_LOCK = threading.Lock()
-_CLOUD_TICK_SECONDS = 10          # watchdog 轮询周期（检测游戏退出；10 秒足够）
+_CLOUD_TICK_SECONDS = 15          # 0.1.48：watchdog 轮询周期（10→15 秒；退出检测最晚迟 15 秒）
 _CLOUD_PULL_SCAN_SECONDS = 900    # 自动拉取扫描周期（15 分钟；坚果云有月度请求限额）
 _CLOUD_WATCHDOG_STOP = threading.Event()
 _CLOUD_WATCHDOG_THREAD = None
@@ -1393,20 +1399,68 @@ def _cloud_force_appids(conf=None):
     return set(str(x) for x in (conf.get("force_appids") or []) if str(x).isdigit())
 
 
+# 0.1.48：console_log 的 (size, mtime) 没变 → 复用上次结果；
+# 每 ~75 秒才全量读一次（含 /proc 扫描）。
+_CLOUD_RUNNING_STATE = {}
+
+
 def _cloud_running_games(steam_root):
     """正在运行的游戏 appid：/proc（reaper/SteamAppId）+ console_log 事件兜底。
 
     0.1.23 实测：Decky 后端的 /proc 里看不到 Steam 的 reaper 进程（只有
     gamescopereaper），所以「游戏退出」事件要靠 Steam 自己的
     ``logs/console_log.txt`` 里的 ``Game process removed`` 兜底。
+
+    0.1.48：每跳只 ``stat`` 一次 console_log.txt；size/mtime 没变就直接复用
+    上次结果（不读 128KB、不扫 /proc）——不玩游戏时几乎零开销。
     """
     if cloud_sync is None or not steam_root:
         return set()
-    log_path = os.path.join(str(steam_root), "logs", "console_log.txt")
+    root = str(steam_root)
+    log_path = os.path.join(root, "logs", "console_log.txt")
     try:
-        return cloud_sync.running_game_appids(console_log=log_path)
+        st = os.stat(log_path)
+        sig = (int(st.st_size), int(st.st_mtime))
+    except OSError:
+        sig = (-1, -1)
+    now = time.time()
+    cache = _CLOUD_RUNNING_STATE
+    if cache.get("root") == root and cache.get("sig") == sig:
+        if now - float(cache.get("full_ts") or 0) < 75.0:
+            return set(cache.get("result") or ())
+    try:
+        result = cloud_sync.running_game_appids(console_log=log_path)
     except Exception:
         return set()
+    _CLOUD_RUNNING_STATE.update({
+        "root": root, "sig": sig,
+        "result": set(result), "full_ts": now,
+    })
+    return result
+
+
+# 0.1.48：addpath 预热的节流表（同一 appid 5 分钟内只试一次）
+_CLOUD_WARM_TS = {}
+
+
+def _cloud_warm_overrides(appids):
+    """对几个 appid 强制刷新 AppInfo addpath（失败/已查过的由 cloud_sync 内部处理）。
+
+    0.1.48：只在「磁盘缓存里还没有记录」的 Auto-Cloud 已安装游戏上触发，
+    成功（含空结果）落盘后，扫描路径就完全不用联网了。
+    """
+    if cloud_sync is None:
+        return
+    now = time.time()
+    for appid in appids or []:
+        appid = str(appid)
+        if now - float(_CLOUD_WARM_TS.get(appid) or 0) < 300.0:
+            continue
+        _CLOUD_WARM_TS[appid] = now
+        try:
+            cloud_sync.refresh_ufs_root_addpaths(appid)
+        except Exception:
+            pass
 
 
 def _cloud_note_last(account, appid, op):
@@ -1673,6 +1727,11 @@ def _run_cloud_sync_job(job, account, appid, op, prune=False, auto=False):
     """云存档任务体：upload / download（只搬文件，全程不动 Steam 进程）。"""
     if cloud_sync is None:
         raise RuntimeError("云同步模块 cloud_sync 未加载（请重装插件）")
+    # 0.1.48：下载落盘需要 addpath 定位；先刷新一次（后台任务，联网可接受）
+    try:
+        cloud_sync.refresh_ufs_root_addpaths(str(appid))
+    except Exception:
+        pass
     steam_root = detect_steam_root()
     if not steam_root:
         raise RuntimeError("找不到 Steam 根目录")
@@ -1750,9 +1809,24 @@ def _cloud_auto_upload_after_exit(steam_root, client, account, appid):
         installed = set()
     if installed and str(appid) not in installed:
         return False
-    saves = cloud_sync.scan_local_saves(
-        steam_root, accounts=[account], appids=[appid]) or {}
+    try:
+        saves = cloud_sync.scan_local_saves(
+            steam_root, accounts=[account], appids=[appid]) or {}
+    except Exception:
+        saves = {}
     local = (saves.get(str(account), {}) or {}).get(str(appid))
+    if not local:
+        # 0.1.48：可能是 Auto-Cloud 的 addpath 缓存还没就绪 → 现场 refresh 再扫一次
+        try:
+            cloud_sync.refresh_ufs_root_addpaths(str(appid))
+        except Exception:
+            pass
+        try:
+            saves = cloud_sync.scan_local_saves(
+                steam_root, accounts=[account], appids=[appid]) or {}
+        except Exception:
+            saves = {}
+        local = (saves.get(str(account), {}) or {}).get(str(appid))
     if not local:
         return False
     _uploaded_at, manifest = cloud_sync.read_remote_manifest(client, account, appid)
@@ -1811,6 +1885,18 @@ def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
     appids = sorted({a for items in candidates.values() for a in items})
     owned_map = _cloud_owned_map(steam_root, sls_dir, appids)
     forced = _cloud_force_appids()
+    # 0.1.48：addpath 缓存缺失的 Auto-Cloud 游戏先补一次，否则扫描 0 个文件
+    # 会被误判成 remote_only（拉取落到错误的目录）。
+    try:
+        missing = set(cloud_sync.missing_override_appids(steam_root) or [])
+    except Exception:
+        missing = set()
+    for appid in appids:
+        if appid in missing and appid not in running:
+            try:
+                cloud_sync.refresh_ufs_root_addpaths(appid)
+            except Exception:
+                pass
     last = state.get("last") if isinstance(state.get("last"), dict) else {}
     for account, items in candidates.items():
         for appid in sorted(items):
@@ -1854,9 +1940,16 @@ def _cloud_pull_after_install(appid):
     背景：自动拉取扫描最久 900 秒一轮（且以前有游戏在跑时整轮跳过）；新装的
     游戏如果在这之前被打开玩，退出时新存档会被判 local_newer 自动上传 →
     覆盖远端旧档。装完立刻拉一次，把这个窗口缩到 0。返回是否入队了拉取任务。
+
+    0.1.48：开头先把 AppInfo(addpath) 刷新进缓存（安装刚拉过 AppInfo，通常
+    命中内存缓存 → 很快），保证随后 scan_local_saves 能扫到 Auto-Cloud 存档。
     """
     if cloud_sync is None:
         return False
+    try:
+        cloud_sync.refresh_ufs_root_addpaths(str(appid))
+    except Exception:
+        pass
     conf = _cloud_conf()
     if not _cloud_auto_enabled(conf):
         return False
@@ -1945,23 +2038,83 @@ def _cloud_watchdog_tick():
         state["running"] = sorted(running)
         updated = True
     exited = sorted(prev - set(running))
-    if exited:
+    now = time.time()
+    pending = state.get("pending_upload")
+    if not isinstance(pending, dict):
+        pending = {}
+    # 0.1.48：pending 重试 —— 退出那一拍如果本地存档还没扫到（addpath 没就绪 /
+    # AppInfo 超时），以前直接静默跳过、再也不上传；现在记进 state 的
+    # pending_upload，之后每 15 秒一跳继续试（最多 5 次 / 10 分钟）。
+    for _appid in list(pending):
+        item = pending.get(_appid)
+        if (not isinstance(item, dict)
+                or now - float(item.get("ts") or 0) > 600.0
+                or int(item.get("tries") or 0) >= 5):
+            pending.pop(_appid, None)
+    for appid in exited:
+        if not isinstance(pending.get(appid), dict):
+            pending[appid] = {"ts": now, "tries": 0}
+    todo = sorted(set(exited) | set(pending))
+    touched = bool(exited)
+    if todo:
         try:
             client = _cloud_client()
         except Exception:
             client = None
         if client is not None:
-            owned_map = _cloud_owned_map(steam_root, detect_sls_dir(), exited)
+            owned_map = _cloud_owned_map(steam_root, detect_sls_dir(), todo)
             forced = _cloud_force_appids()
-            saves = cloud_sync.scan_local_saves(steam_root, appids=exited) or {}
-            for account, games in saves.items():
-                for appid in sorted(games):
-                    if owned_map.get(appid, True) and appid not in forced:
-                        continue
+            accounts = cloud_sync.account_ids(steam_root) or []
+            for appid in todo:
+                item = pending.get(appid) or {"ts": now, "tries": 0}
+                if owned_map.get(appid, True) and appid not in forced:
+                    pending.pop(appid, None)        # Steam 真拥有 → 不碰
+                    touched = True
+                    continue
+                uploaded = False
+                for account in accounts:
                     try:
-                        _cloud_auto_upload_after_exit(steam_root, client, account, appid)
+                        if _cloud_auto_upload_after_exit(
+                                steam_root, client, account, appid):
+                            uploaded = True
+                            decky.logger.info(
+                                "[云同步] 退出后自动上传已入队：%s/%s",
+                                account, appid)
+                            break
                     except Exception as exc:
-                        decky.logger.info("[云同步] 自动上传检查失败 %s: %s", appid, exc)
+                        decky.logger.info("[云同步] 自动上传检查失败 %s: %s",
+                                          appid, exc)
+                if uploaded:
+                    pending.pop(appid, None)
+                    touched = True
+                    continue
+                try:
+                    has_files = bool(
+                        cloud_sync.scan_local_saves(steam_root, appids=[appid]))
+                except Exception:
+                    has_files = False
+                if has_files:
+                    pending.pop(appid, None)    # 本地有存档 → 状态不需要上传
+                    touched = True
+                    continue
+                tries = int(item.get("tries") or 0) + 1
+                if tries < 5:
+                    pending[appid] = {"ts": float(item.get("ts") or now),
+                                      "tries": tries}
+                    touched = True
+                else:
+                    pending.pop(appid, None)
+                    touched = True
+    if pending:
+        if state.get("pending_upload") != pending:
+            touched = True
+        state["pending_upload"] = pending
+    else:
+        if state.get("pending_upload"):
+            touched = True
+        state.pop("pending_upload", None)
+    if touched:
+        updated = True
     now = time.time()
     if now - float(state.get("last_pull_scan") or 0) >= _CLOUD_PULL_SCAN_SECONDS:
         # 0.1.40：以前「有游戏在跑就整轮跳过」→ 玩游戏期间其它游戏永远轮不到
@@ -2951,6 +3104,16 @@ class Plugin:
             # 0.1.31：只列 / 只同步「当前登录账号」的存档
             account = _cloud_current_account(steam_root)
             only_accounts = [account] if account else None
+
+            # 0.1.48：addpath 落盘缓存 —— 磁盘也没记录的 Auto-Cloud 已安装游戏
+            # 在这里补一次 AppInfo 并落盘；之后打开页面全程只读缓存不联网。
+            try:
+                missing = await asyncio.to_thread(
+                    cloud_sync.missing_override_appids, steam_root)
+                if missing:
+                    await asyncio.to_thread(_cloud_warm_overrides, missing)
+            except Exception:
+                pass
 
             def _build():
                 t0 = time.time()
