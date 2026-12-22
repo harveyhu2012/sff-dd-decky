@@ -158,6 +158,35 @@ class CandidateExesTest(_Base):
         self.assertTrue(res["exes"][0]["has_backup"])
         self.assertFalse(res["exes"][0]["unpacked"])
 
+    def test_same_name_unpacked_copy_suppresses_packed_sibling(self):
+        """0.1.44：Ship/Hades2.exe 已脱壳（有 .bak_stub），同名的旧副本
+        Release/Hades2.exe 仍带 .bind → 不算「待脱壳」。"""
+        game = self.root / "game"
+        (game / "Ship").mkdir(parents=True)
+        (game / "Release").mkdir(parents=True)
+        _big_exe(game / "Ship" / "Hades2.exe", [".text", ".rdata"])
+        _write(game / "Ship" / "Hades2.exe.bak_stub",
+               _pe_bytes([".text", ".bind"], pad=200 * 1024))
+        _big_exe(game / "Release" / "Hades2.exe", [".text", ".bind"])
+        res = steamstub.probe_game_dir(str(game))
+        self.assertFalse(res["has_steamstub"])
+        self.assertEqual(res["packed"], [])
+        self.assertEqual([e["rel"] for e in res["unpacked"]], ["Ship/Hades2.exe"])
+
+    def test_different_name_packed_still_detected(self):
+        """不同名的带壳 exe 仍然报 packed（只有同名副本才被已脱壳那份压掉）。"""
+        game = self.root / "game"
+        (game / "Ship").mkdir(parents=True)
+        (game / "Release").mkdir(parents=True)
+        _big_exe(game / "Ship" / "Hades2.exe", [".text", ".rdata"])
+        _write(game / "Ship" / "Hades2.exe.bak_stub",
+               _pe_bytes([".text", ".bind"], pad=200 * 1024))
+        _big_exe(game / "Release" / "OtherGame.exe", [".text", ".bind"])
+        res = steamstub.probe_game_dir(str(game))
+        self.assertTrue(res["has_steamstub"])
+        self.assertEqual([e["rel"] for e in res["packed"]],
+                         ["Release/OtherGame.exe"])
+
 
 class UnpackGameDirTest(_Base):
     def _steamless_dir(self):
