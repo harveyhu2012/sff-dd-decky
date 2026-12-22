@@ -671,5 +671,33 @@ class LuaLocalManifestTest(unittest.TestCase):
         self.assertEqual(extra, [])
 
 
+class PausedCancelRpcTest(unittest.TestCase):
+    """0.1.37：队列页对「已暂停」的任务点取消 —— RPC 层要真的归档并清缓存。"""
+
+    def test_cancel_job_archives_paused_install(self):
+        mgr = main.job_manager.JobManager()
+        entries = [{"id": "install-5", "kind": "install", "appid": "1145360",
+                    "name": "Hades", "bytesDone": 1, "bytesTotal": 2,
+                    "startedAt": 1.0}]
+        cleaned = []
+        mgr.restore_paused(entries, on_cancel=lambda j: cleaned.append(j.appid))
+        with mock.patch.object(main.job_manager, "job_manager", mgr):
+            resp = asyncio.run(main.Plugin().cancel_job("install-5"))
+        self.assertTrue(resp["ok"])
+        self.assertEqual(mgr.get("install-5").status, "cancelled")
+        self.assertEqual(cleaned, ["1145360"])
+
+    def test_restored_cancel_cleanup_only_for_install(self):
+        with mock.patch.object(main, "_cleanup_install_work") as spy:
+            job = types.SimpleNamespace(kind="uninstall", appid="1")
+            self.assertIsNone(main._cancel_cleanup_for_restored(job))
+            spy.assert_not_called()
+        with mock.patch.object(main, "_cleanup_install_work",
+                               return_value=True) as spy:
+            job = types.SimpleNamespace(kind="install", appid="1145360")
+            self.assertTrue(main._cancel_cleanup_for_restored(job))
+            spy.assert_called_once_with("1145360")
+
+
 if __name__ == "__main__":
     unittest.main()

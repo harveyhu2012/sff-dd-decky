@@ -356,6 +356,82 @@ class TestJobManager(unittest.TestCase):
         release.set()
         self.assertTrue(self._wait_finished(mgr, job_a))
 
+    def test_paused_cancel_cleans_and_marks_cancelled(self):
+        """0.1.37：暂停中的任务也能取消 —— 状态 cancelled + 调 on_cancel 删缓存。"""
+        mgr = JobManager()
+        started = threading.Event()
+        release = threading.Event()
+        cleaned = []
+
+        def blocker(job):
+            started.set()
+            release.wait(5.0)
+            raise KeyboardInterrupt("pause")
+
+        job, err = mgr.submit("install", "11", target=blocker,
+                              on_cancel=lambda j: cleaned.append(j.appid))
+        self.assertIsNone(err)
+        self.assertTrue(started.wait(5.0))
+        self.assertTrue(mgr.cancel(job.id, "pause"))
+        release.set()
+        self.assertTrue(self._wait_status(job, "paused"))
+        self.assertEqual(cleaned, [])            # 暂停本身不删下载缓存
+
+        # 队列里的 paused 任务没有工作线程在监听 cancel_event，
+        # 点「取消」必须由 cancel() 直接归档（否则点了没反应）
+        self.assertTrue(mgr.cancel(job.id, "cancel"))
+        self.assertTrue(self._wait_finished(mgr, job))
+        self.assertEqual(job.status, "cancelled")
+        self.assertEqual(cleaned, ["11"])
+
+    def test_paused_pause_again_is_noop(self):
+        """0.1.37：已暂停的任务再点「暂停」保持原样（不误删缓存、不改状态）。"""
+        mgr = JobManager()
+        entries = [{"id": "install-6", "kind": "install", "appid": "95",
+                    "name": "X", "bytesDone": 1, "bytesTotal": 2,
+                    "startedAt": 1.0}]
+        cleaned = []
+        mgr.restore_paused(entries, on_cancel=lambda j: cleaned.append(j.appid))
+        job = mgr.get("install-6")
+        self.assertTrue(mgr.cancel(job.id, "pause"))
+        self.assertEqual(job.status, "paused")
+        self.assertEqual(cleaned, [])
+        self.assertEqual(job.finished_at, 0.0)
+
+    def test_restore_paused_cancel_uses_on_cancel(self):
+        """0.1.37：重启恢复的 paused 任务取消时走 on_cancel，并从 jobs.json 消失。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            mgr = JobManager()
+            mgr.set_persist_dir(td)
+            cleaned = []
+            entries = [{"id": "install-5", "kind": "install", "appid": "1145360",
+                        "name": "Hades", "bytesDone": 10, "bytesTotal": 20,
+                        "startedAt": 1.0}]
+            self.assertEqual(
+                mgr.restore_paused(
+                    entries, on_cancel=lambda j: cleaned.append(j.appid)), 1)
+            job = mgr.get("install-5")
+            self.assertEqual(job.status, "paused")
+            self.assertTrue(mgr.cancel(job.id, "cancel"))
+            self.assertEqual(job.status, "cancelled")
+            self.assertTrue(job.finished_at > 0)
+            self.assertEqual(cleaned, ["1145360"])
+            # 取消后不再落盘：重启不会再恢复出这条已取消的任务
+            self.assertEqual(mgr.load_interrupted(), [])
+
+    def test_restore_paused_without_on_cancel_still_archives(self):
+        """0.1.37：未传 on_cancel 时取消也要改状态（只是不删文件）。"""
+        mgr = JobManager()
+        entries = [{"id": "install-7", "kind": "install", "appid": "77",
+                    "name": "Y", "bytesDone": 0, "bytesTotal": 0,
+                    "startedAt": 1.0}]
+        mgr.restore_paused(entries)
+        job = mgr.get("install-7")
+        self.assertTrue(mgr.cancel(job.id, "cancel"))
+        self.assertEqual(job.status, "cancelled")
+        self.assertTrue(job.finished_at > 0)
+
     def test_restore_paused_and_persist_roundtrip(self):
         """重启恢复：jobs.json → restore_paused → paused 记录；paused 也会被落盘。"""
         import tempfile

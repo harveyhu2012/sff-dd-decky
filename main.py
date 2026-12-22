@@ -1179,6 +1179,13 @@ def _cleanup_install_work(appid):
     return False
 
 
+def _cancel_cleanup_for_restored(job):
+    """0.1.37：重启恢复出来的任务被「取消」时调用（只清安装任务的下载缓存）。"""
+    if getattr(job, "kind", "") == "install":
+        return _cleanup_install_work(job.appid)
+    return None
+
+
 def _run_verify_job(job, appid):
     """校验任务体：Steam 式「验证文件完整性」—— 发现坏块直接修复。"""
     if sff_verify is None:
@@ -2244,7 +2251,10 @@ class Plugin:
         interrupted = job_manager.job_manager.load_interrupted()
         # Steam 式语义：启动后自动把上次的队列恢复出来，但全部停在「已暂停」，
         # 由用户手工点「继续」（不再弹「是否恢复队列」的提示条）。
-        restored = job_manager.job_manager.restore_paused(interrupted)
+        # 0.1.37：恢复出来的任务没有 submit 时注册的 on_cancel，这里补上，
+        # 否则「取消」暂停中的任务只改状态、不删已下载的缓存。
+        restored = job_manager.job_manager.restore_paused(
+            interrupted, on_cancel=_cancel_cleanup_for_restored)
         if restored:
             decky.logger.info(
                 "已把 %d 个上次未完成的任务恢复为「已暂停」（队列页可继续）", restored)
@@ -2845,12 +2855,20 @@ class Plugin:
             return {"ok": False, "code": "internal", "message": str(exc)}
 
     async def cancel_job(self, job_id: str) -> dict:
-        """取消任务：与 Steam 的 Cancel 一致 —— 同时删掉已下载的缓存。"""
-        return {"ok": job_manager.job_manager.cancel(str(job_id), "cancel")}
+        """取消任务：与 Steam 的 Cancel 一致 —— 同时删掉已下载的缓存。
+
+        0.1.37：放到工作线程执行 —— 取消「已暂停」的安装会同步删掉
+        <work>/<appid>（可能是几十 GB），不能阻塞 Decky 的事件循环。
+        """
+        ok = await asyncio.to_thread(
+            job_manager.job_manager.cancel, str(job_id), "cancel")
+        return {"ok": ok}
 
     async def pause_job(self, job_id: str) -> dict:
         """暂停任务：与 Steam 的 Pause 一致 —— 保留已下载内容，可随时继续。"""
-        return {"ok": job_manager.job_manager.cancel(str(job_id), "pause")}
+        ok = await asyncio.to_thread(
+            job_manager.job_manager.cancel, str(job_id), "pause")
+        return {"ok": ok}
 
     async def resume_job(self, job_id: str) -> dict:
         """继续一个已暂停的安装任务（重新入队 → 走 verify 续传）。"""

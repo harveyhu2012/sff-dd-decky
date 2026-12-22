@@ -343,6 +343,12 @@ class JobManager(object):
         """取消 / 暂停任务。
 
         :param mode: ``"cancel"``（默认，取消并删已下载）或 ``"pause"``（暂停，保留）。
+
+        0.1.37：``paused`` 的任务没有工作线程在监听 cancel_event，必须在这里
+        直接归档（否则「取消」点了没反应）：
+        - ``paused`` + ``cancel`` → 状态 cancelled，调 on_cancel 删下载缓存；
+        - ``paused`` + ``pause``  → 已在暂停，保持原样；
+        - ``running``/``queued`` → 走原来的停止路径（工作线程或排队分支收尾）。
         """
         job = self._jobs.get(str(job_id))
         if job is None:
@@ -353,14 +359,23 @@ class JobManager(object):
             job.cancel()
         # 排队中的任务立即归档（不占队列位）
         queued_hit = False
+        paused_hit = False
         with self._lock:
             if job in self._queue and job.status == "queued":
                 self._queue.remove(job)
                 self._targets.pop(job.id, None)
                 self._on_events.pop(job.id, None)
                 queued_hit = True
+            elif job.status == "paused":
+                paused_hit = True
         if queued_hit:
             self._finish_interrupted(job)
+        elif paused_hit and mode != "pause":
+            # paused 没有工作线程做收尾（走不到 _finish_and_relay 的持久化），
+            # 这里补一次归档 + 落盘，让 jobs.json 不再保留这条已取消记录
+            self._finish_interrupted(job)
+            with self._lock:
+                self._persist_write()
         return True
 
     def get(self, job_id):
@@ -512,11 +527,14 @@ class JobManager(object):
             except OSError:
                 pass
 
-    def restore_paused(self, entries):
+    def restore_paused(self, entries, on_cancel=None):
         """把上次未完成的条目（jobs.json）恢复成队列里的 ``paused`` 记录。
 
         Steam 式语义：启动后自动把队列恢复出来，但全部停在「已暂停」，
         由用户手工点「继续」（不再弹「是否恢复队列」的提示条）。
+        :param on_cancel: 可选回调（job）；恢复出来的任务被「取消」时调用
+            （删 <work>/<appid> 下载缓存）。0.1.37：恢复的任务没有 submit
+            时注册的 on_cancel，不传的话「取消」只改状态、不删已下载文件。
         返回恢复的条数。
         """
         count = 0
@@ -531,6 +549,7 @@ class JobManager(object):
                         continue
                     job = Job(jid, str(e.get("kind") or "install"),
                               appid, e.get("name") or "")
+                    job.on_cancel = on_cancel
                     job.status = "paused"
                     job.bytes_done = int(e.get("bytesDone") or 0)
                     job.bytes_total = int(e.get("bytesTotal") or 0)
