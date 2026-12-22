@@ -13,7 +13,8 @@
   否则装到设备上"设置页会显示引擎缺失"，白跑一趟）。
 #>
 param(
-    [string]$EngineFrom = ''
+    [string]$EngineFrom = '',
+    [switch]$SkipKeyPoolRefresh
 )
 $ErrorActionPreference = 'Stop'
 
@@ -42,6 +43,43 @@ $newVer = '{0}.{1}.{2}' -f $verMatch.Groups[1].Value, $verMatch.Groups[2].Value,
 $pkgNew = $pkgRaw -replace '"version"\s*:\s*"\d+\.\d+\.\d+"', ('"version": "' + $newVer + '"')
 [System.IO.File]::WriteAllText($pkgPath, $pkgNew, (New-Object System.Text.UTF8Encoding($false)))
 Write-Output ("  版本号递增: {0} -> {1}" -f $oldVer, $newVer)
+
+# ---------------------------------------------------------------
+# 0) 刷新 key 池（depotkeys.db）—— 打包不再带旧 key
+#    每天最多刷新一次（看 depotkeys.db 的修改日期；当天已刷新就跳过）。
+#    下载 66 MB 耗时较长，失败不阻断打包，沿用现有 cache。
+#    可用 -SkipKeyPoolRefresh 显式跳过。
+#    注：用 cmd /c + 临时文件规避 PS5.1 把 native stderr 当错误终止
+# ---------------------------------------------------------------
+if (-not $SkipKeyPoolRefresh) {
+    $keyDb = Join-Path $src 'sff_dd\cache\depotkeys.db'
+    $needKeyRefresh = $true
+    if (Test-Path -LiteralPath $keyDb) {
+        $dbDate = (Get-Item -LiteralPath $keyDb).LastWriteTime.Date
+        if ($dbDate -ge (Get-Date).Date) {
+            $needKeyRefresh = $false
+            Write-Output ("=== key 池今日已刷新（{0}），跳过下载 ===" -f $dbDate.ToString('yyyy-MM-dd'))
+        }
+    }
+    if ($needKeyRefresh) {
+        Write-Output '=== 刷新 key 池（depotkeys；每天最多一次）==='
+        Push-Location $src
+        cmd /c "python -m sff_dd.depotkeys download > keypool_out.txt 2>&1"
+        $kpExit = $LASTEXITCODE
+        $kpOut = ''
+        if (Test-Path (Join-Path $src 'keypool_out.txt')) {
+            $kpOut = Get-Content -LiteralPath (Join-Path $src 'keypool_out.txt') -Raw -Encoding UTF8
+            Remove-Item -LiteralPath (Join-Path $src 'keypool_out.txt') -Force
+        }
+        Pop-Location
+        $kpTail = (($kpOut -split "`r?`n") | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 1)
+        if ($kpExit -eq 0) {
+            Write-Output ('  OK   ' + $kpTail)
+        } else {
+            Write-Output ('  WARN key 池刷新失败（沿用现有 depotkeys.db）：' + $kpTail)
+        }
+    }
+}
 
 # ---------------------------------------------------------------
 # 1) 前置校验
