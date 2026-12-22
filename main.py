@@ -1740,7 +1740,16 @@ def _cloud_submit(account, appid, op, auto=True):
 
 
 def _cloud_auto_upload_after_exit(steam_root, client, account, appid):
-    """游戏刚退出：只在「本地比远端新」时才自动上传（远端更新则不动，避免覆盖另一台）。"""
+    """游戏刚退出：只在「本地比远端新」时才自动上传（远端更新则不动，避免覆盖另一台）。
+
+    0.1.46：存档同步只对本机已安装的游戏生效（卸载后不再自动上传）。
+    """
+    try:
+        installed = cloud_sync.installed_appids(steam_root) or set()
+    except Exception:
+        installed = set()
+    if installed and str(appid) not in installed:
+        return False
     saves = cloud_sync.scan_local_saves(
         steam_root, accounts=[account], appids=[appid]) or {}
     local = (saves.get(str(account), {}) or {}).get(str(appid))
@@ -1763,20 +1772,19 @@ def _cloud_auto_upload_after_exit(steam_root, client, account, appid):
 
 
 def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
-    """定时扫描（轻量）：**只处理本机有的游戏**（本地有存档 ∪ 本机已安装）。
+    """定时扫描（轻量）：**只处理本机已安装的游戏**（0.1.46 起）。
 
-    0.1.30：
-      * 候选 =（本地有存档 ∪ 本机已安装）∩ 远端有存档 —— 只碰「本机有的游戏」；
-        以前把「远端所有 AppID」当候选，玩过的游戏一多，另一台机器就会把
-        几百个没装过的游戏的存档全拉回本机；
-      * 本机已安装的游戏**每轮都比较**：本地没有存档目录（换机后首次）的由后面的
-        remote_only 判定拉回来；已同步过的（uploaded_at ≤ last.download）直接跳过；
-      * 远端 appid 列表（1 次 PROPFIND / 账号）只用来过滤，省掉对远端没存档的 appid 的 GET。
+    0.1.30：候选 =（本地有存档 ∪ 本机已安装）∩ 远端有存档；
+    0.1.46（用户确认）：**存档同步只对本机已安装的游戏生效** —— 候选改为
+      「本机已安装 ∩ 远端有存档」；没装/已卸载的游戏即使 userdata 里还留着
+      存档也不再自动拉取（也不再出现在存档同步页列表里）。
+    本机已安装的游戏**每轮都比较**：本地没有存档目录（换机后首次）的由后面的
+    remote_only 判定拉回来；已同步过的（uploaded_at ≤ last.download）直接跳过；
+    远端 appid 列表（1 次 PROPFIND / 账号）只用来过滤，省掉对远端没存档的 appid 的 GET。
 
     常规轮询**不哈希本地存档**（省 IO / 省电）：只有「远端确实更新了」的
     appid 才会 `scan_local_saves` 算 sha256。
     """
-    dirs = cloud_sync.list_local_save_dirs(steam_root) or {}
     accounts = cloud_sync.account_ids(steam_root) or []
     if not accounts:
         return
@@ -1784,7 +1792,7 @@ def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
         installed = cloud_sync.installed_appids(steam_root) or set()
     except Exception:
         installed = set()
-    if not installed and not dirs:
+    if not installed:
         return
     candidates = {}
     for account in accounts:
@@ -1795,8 +1803,7 @@ def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
             continue
         if not remote_items:
             continue                    # 远端这个账号没有存档 → 没得拉
-        picked = set(appid for appid in (set(dirs.get(account) or []) | installed)
-                     if appid in remote_items)
+        picked = set(appid for appid in installed if appid in remote_items)
         if picked:
             candidates[account] = picked
     if not candidates:
@@ -3129,6 +3136,15 @@ class Plugin:
             if not appid.isdigit():
                 return {"ok": False, "code": "invalid_app_id",
                         "message": "AppID 必须是数字"}
+            # 0.1.46：存档同步只对本机已安装的游戏生效（没装/卸载的不再同步）
+            try:
+                installed = await asyncio.to_thread(
+                    cloud_sync.installed_appids, detect_steam_root())
+            except Exception:
+                installed = set()
+            if installed and appid not in installed:
+                return {"ok": False, "code": "not_installed",
+                        "message": "存档同步只对本机已安装的游戏生效：{} 未安装".format(appid)}
             # 0.1.21：Steam 真拥有的游戏自动禁用（官方云接管）；用户「强制启用」后可放行
             conf = _cloud_conf()
             forced = _cloud_force_appids(conf)

@@ -158,6 +158,72 @@ class AutoPullScanTest(_Base):
         submitted = self._run(set(), compare_state="local_newer")
         self.assertEqual(submitted, [])
 
+    def test_uninstalled_appid_not_pulled(self):
+        """0.1.46：候选只取已安装 —— 没装/卸载的（即使本地有存档）不再自动拉。"""
+        submitted = []
+        manifests = {
+            "111": (1700000000, {"files": {"a.dat": {"size": 1, "mtime": 1.0}}}),
+            "222": (1700000000, {"files": {"b.dat": {"size": 1, "mtime": 1.0}}}),
+        }
+        fake_cs = types.SimpleNamespace(
+            list_local_save_dirs=lambda root: {"acc": ["222"]},
+            account_ids=lambda root: ["acc"],
+            installed_appids=lambda root: {"111"},
+            list_remote_appids=lambda client, account: {"111", "222"},
+            read_remote_manifest=lambda client, account, appid: manifests[appid],
+            scan_local_saves=lambda *a, **k: {},
+            compare_save=lambda lf, rf, m: {"state": "remote_newer"},
+        )
+
+        def fake_submit(account, appid, op, auto=True):
+            submitted.append((account, appid, op))
+            return True
+
+        with mock.patch.object(main, "cloud_sync", fake_cs), \
+                mock.patch.object(main, "_cloud_owned_map",
+                                  return_value={"111": False, "222": False}), \
+                mock.patch.object(main, "_cloud_force_appids",
+                                  return_value=set()), \
+                mock.patch.object(main, "_cloud_submit",
+                                  side_effect=fake_submit):
+            main._cloud_auto_pull_scan(
+                "/steam", "/sls", object(), {"last": {}}, set())
+        self.assertEqual(submitted, [("acc", "111", "download")])
+
+
+class UploadAfterExitInstalledTest(_Base):
+    """0.1.46：游戏退出后自动上传只对本机已安装的游戏生效。"""
+
+    def _run(self, installed, state="local_newer"):
+        submitted = []
+        fake_cs = types.SimpleNamespace(
+            installed_appids=lambda root: set(installed),
+            scan_local_saves=lambda *a, **k: {"acc": {"620": {"files": []}}},
+            read_remote_manifest=lambda c, a, p: (0, None),
+            compare_save=lambda lf, rf, m: {"state": state},
+        )
+
+        def fake_submit(account, appid, op, auto=True):
+            submitted.append((account, appid, op))
+            return True
+
+        with mock.patch.object(main, "cloud_sync", fake_cs), \
+                mock.patch.object(main, "_cloud_submit",
+                                  side_effect=fake_submit):
+            got = main._cloud_auto_upload_after_exit(
+                "/steam", object(), "acc", "620")
+        return got, submitted
+
+    def test_uninstalled_not_uploaded(self):
+        got, submitted = self._run(installed={"646570"})
+        self.assertFalse(got)
+        self.assertEqual(submitted, [])
+
+    def test_installed_local_newer_uploads(self):
+        got, submitted = self._run(installed={"620"})
+        self.assertTrue(got)
+        self.assertEqual(submitted, [("acc", "620", "upload")])
+
 
 if __name__ == "__main__":
     unittest.main()

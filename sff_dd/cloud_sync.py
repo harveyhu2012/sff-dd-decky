@@ -59,7 +59,7 @@ __all__ = [
     "running_game_appids", "running_games_from_console_log",
     "steam_owned_state", "read_remote_manifest",
     "list_local_save_dirs", "installed_appids", "read_remotecache",
-    "resolve_local_files",
+    "resolve_local_files", "ufs_root_addpaths",
     "is_game_appid",
     "make_client",
 ]
@@ -740,6 +740,65 @@ _ROOT_DIRS = {
     "18": ("users/{user}",),
 }
 
+# 0.1.46：AppInfo ufs.rootoverrides 里的 root 是**名字**（WinAppDataLocal 等），
+# remotecache.vdf 里的 root 是**编号**（3 等）；这里做名字 → 编号的映射。
+_UFS_ROOT_IDS = {
+    "GameInstall": "1",
+    "WinMyDocuments": "2",
+    "WinAppDataLocal": "3",
+    "WinAppDataRoaming": "4",
+    "WinSavedGames": "9",
+    "WinProgramData": "10",
+    "WinAppDataLocalLow": "12",
+    "WindowsHome": "18",
+    "WinUserProfile": "18",
+}
+
+# {appid: (ts, {root_num: addpath})} —— 避免每个文件每个 watchdog 轮都打 AppInfo
+_UFS_OVERRIDE_CACHE = {}
+_UFS_OVERRIDE_TTL = 3600.0
+
+
+def ufs_root_addpaths(appid):
+    """AppInfo ``ufs.rootoverrides``（Windows 条目）→ ``{root_num: addpath}``。
+
+    实机例子（Alabaster Dawn 3110760）::
+
+        "ufs": {"rootoverrides": {"0": {"root": "WinAppDataLocal",
+                "useinstead": "WinAppDataLocal", "os": "Windows",
+                "addpath": "Alabaster Dawn/Saves/"}}}
+
+    remotecache.vdf 里 rel = ``Default/System.save``（root=3），但真实文件在
+    ``AppData/Local/Alabaster Dawn/Saves/Default/System.save`` —— 少了 addpath
+    这一层就找不到存档（0.1.45 前 3110760 扫到 0 个文件 → 被自动同步跳过）。
+    取不到 AppInfo（离线/解析失败）返回 ``{}``（缓存 1 小时，避免反复超时）。
+    """
+    appid = str(appid)
+    now = time.time()
+    cached = _UFS_OVERRIDE_CACHE.get(appid)
+    if cached is not None and now - cached[0] < _UFS_OVERRIDE_TTL:
+        return cached[1]
+    out = {}
+    try:
+        from . import appinfo as _appinfo
+        info = _appinfo.fetch_info(appid) or {}
+        ovs = ((info.get("ufs") or {}).get("rootoverrides") or {})
+        for _k, ov in (ovs.items() if isinstance(ovs, dict) else []):
+            if not isinstance(ov, dict):
+                continue
+            osname = str(ov.get("os") or "").strip().lower()
+            if osname and osname != "windows":
+                continue
+            addpath = str(ov.get("addpath") or "").replace("\\", "/").strip("/")
+            name = str(ov.get("useinstead") or ov.get("root") or "")
+            rid = _UFS_ROOT_IDS.get(name, "")
+            if rid and addpath:
+                out[rid] = addpath
+    except Exception:
+        out = {}
+    _UFS_OVERRIDE_CACHE[appid] = (now, out)
+    return out
+
 
 def _pfx_user_names(steam_root, appid):
     """pfx 里的 Windows 用户目录名（steamuser 优先，其次其它）。"""
@@ -756,7 +815,12 @@ def _pfx_user_names(steam_root, appid):
 
 
 def _autocloud_root_dirs(steam_root, appid, root):
-    """按 Auto-Cloud root 编号给出「精确的本地目录」候选（可能为空列表）。"""
+    """按 Auto-Cloud root 编号给出「精确的本地目录」候选（可能为空列表）。
+
+    0.1.46：该 root 在 AppInfo ``ufs.rootoverrides`` 里有 ``addpath`` 时
+    （如 Alabaster Dawn：WinAppDataLocal + ``Alabaster Dawn/Saves/``），
+    把「基础目录 / addpath」**前置**为第一候选 —— 实际存档文件就在这里。
+    """
     spec = _ROOT_DIRS.get(str(root or ""))
     if not spec:
         return []
@@ -777,6 +841,14 @@ def _autocloud_root_dirs(steam_root, appid, root):
             cand = drive_c / tpl
             if cand not in out:
                 out.append(cand)
+    addpath = ufs_root_addpaths(appid).get(str(root or "")) or ""
+    if addpath:
+        with_ap = []
+        for base in out:
+            cand = base / addpath
+            if cand not in with_ap:
+                with_ap.append(cand)
+        out = with_ap + out
     return out
 
 
@@ -1335,8 +1407,8 @@ def _remote_summaries(client, pairs, workers=_REMOTE_FETCH_WORKERS):
     return out, errors
 
 
-def build_overview(steam_root, client=None, accounts=None):
-    """UI 总览：**只列本机有存档的游戏**，并给出各自状态。
+def build_overview(steam_root, client=None, accounts=None, installed_only=True):
+    """UI 总览：**只列本机「已安装」且有存档的游戏**，并给出各自状态。
 
     0.1.29：
       * 不再遍历「远端独有」的 appid —— 本机没装/没存档的游戏不进列表
@@ -1344,10 +1416,27 @@ def build_overview(steam_root, client=None, accounts=None):
       * 远端摘要只在「本机有存档」的 appid 上取，且优先 1 次 GET manifest；
       * 多个 appid 并发取（线程数 ≤ 6）。
 
+    0.1.46（用户确认）：**存档同步只对本机已安装的游戏生效** —— 卸载/没装的
+    游戏即使 userdata 里还留着存档，也不再出现在列表里（也不参与自动同步）；
+    ``installed_only=False`` 可关掉该过滤（排查/测试用）。
+
     返回 ``{"rows": [...], "local_accounts": [...], "remote_accounts": [...],
     "remote_error": ""}``。
     """
     local = scan_local_saves(steam_root, accounts=accounts) or {}
+    if installed_only:
+        try:
+            installed = installed_appids(steam_root) or set()
+        except Exception:
+            installed = set()
+        if installed:
+            kept_local = {}
+            for acc, games in local.items():
+                kept = {a: v for a, v in (games or {}).items()
+                        if a in installed}
+                if kept:
+                    kept_local[acc] = kept
+            local = kept_local
     remote = {}
     remote_error = ""
     remote_accounts = []

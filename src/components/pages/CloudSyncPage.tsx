@@ -272,13 +272,13 @@ export function CloudSyncPage() {
         </Row>
       </Column>
 
-      <SectionTitle>本机存档（{rows.length}）</SectionTitle>
+      <SectionTitle>已安装游戏存档（{rows.length}）</SectionTitle>
       {!data ? (
         <EmptyState title={loading ? "正在读取…" : "尚未读取"} />
       ) : !data.configured ? (
         <EmptyState title="还没有配置 WebDAV" />
       ) : rows.length === 0 ? (
-        <EmptyState title="本机没有发现存档" />
+        <EmptyState title="本机已安装游戏没有发现存档" />
       ) : (
         <Column style={{ gap: 8 }}>
           {rows.map((row) => {

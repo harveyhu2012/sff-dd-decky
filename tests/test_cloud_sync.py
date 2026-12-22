@@ -31,6 +31,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sff_dd import cloud_sync  # noqa: E402
 
 
+# 0.1.46：cloud_sync.ufs_root_addpaths 会查 AppInfo（网络）——
+# 单测里默认让它离线失败，避免每个 resolve_local_files 都打网络等超时。
+_APPINFO_PATCH = None
+
+
+def setUpModule():
+    global _APPINFO_PATCH
+    _APPINFO_PATCH = mock.patch(
+        "sff_dd.appinfo.fetch_info", side_effect=RuntimeError("offline"))
+    _APPINFO_PATCH.start()
+
+
+def tearDownModule():
+    if _APPINFO_PATCH is not None:
+        _APPINFO_PATCH.stop()
+
+
 # --------------------------------------------------------------------------
 # 内存版 WebDAV（只实现 cloud_sync 用到的 5 个方法）
 # --------------------------------------------------------------------------
@@ -1282,6 +1299,78 @@ class InstalledAppidsTest(unittest.TestCase):
     def test_missing_steamapps_returns_empty(self):
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(cloud_sync.installed_appids(td), set())
+
+
+class OverviewInstalledOnlyTest(unittest.TestCase):
+    """0.1.46：存档同步只对本机已安装的游戏生效 —— 没装/卸载的不再列出。"""
+
+    @staticmethod
+    def _seed_installed(steam_root, appid):
+        sa = Path(steam_root) / "steamapps"
+        sa.mkdir(parents=True, exist_ok=True)
+        (sa / ("appmanifest_%s.acf" % appid)).write_text(
+            '"AppState"\n{\n\t"appid"\t\t"%s"\n\t"name"\t\t"Game %s"\n}\n'
+            % (appid, appid), encoding="utf-8")
+
+    def test_uninstalled_appid_not_listed(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td, appid="620")        # 已安装 + 有存档
+            _seed_local(td, appid="813230")     # 有存档但未安装
+            self._seed_installed(td, "620")
+            ov = cloud_sync.build_overview(td)
+            self.assertEqual([r["appid"] for r in ov["rows"]], ["620"])
+
+    def test_installed_only_filter_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            _seed_local(td, appid="620")
+            _seed_local(td, appid="813230")
+            self._seed_installed(td, "620")
+            ov = cloud_sync.build_overview(td, installed_only=False)
+            self.assertEqual(sorted(r["appid"] for r in ov["rows"]),
+                             ["620", "813230"])
+
+
+class UfsRootOverrideTest(unittest.TestCase):
+    """0.1.46：AppInfo ufs.rootoverrides.addpath（Alabaster Dawn 3110760）。"""
+
+    VDF = (
+        '"3110760"\n'
+        '{\n'
+        '\t"Default/System.save"\n'
+        '\t{\n'
+        '\t\t"root"\t\t"3"\n'
+        '\t\t"size"\t\t"4"\n'
+        '\t}\n'
+        '}\n'
+    )
+
+    def setUp(self):
+        cloud_sync._UFS_OVERRIDE_CACHE.clear()
+
+    def tearDown(self):
+        cloud_sync._UFS_OVERRIDE_CACHE.clear()
+
+    def test_addpath_finds_local_save(self):
+        with tempfile.TemporaryDirectory() as td:
+            save = (Path(td) / "steamapps" / "compatdata" / "3110760" / "pfx"
+                    / "drive_c" / "users" / "steamuser" / "AppData" / "Local"
+                    / "Alabaster Dawn" / "Saves" / "Default" / "System.save")
+            save.parent.mkdir(parents=True)
+            save.write_bytes(b"SAVE")
+            rc = Path(td) / "userdata" / "acc" / "3110760" / "remotecache.vdf"
+            rc.parent.mkdir(parents=True)
+            rc.write_text(self.VDF, encoding="utf-8")
+            info = {"ufs": {"rootoverrides": {"0": {
+                "root": "WinAppDataLocal", "useinstead": "WinAppDataLocal",
+                "addpath": "Alabaster Dawn/Saves/", "os": "Windows"}}}}
+            with mock.patch("sff_dd.appinfo.fetch_info", return_value=info):
+                files = cloud_sync.resolve_local_files(td, "acc", "3110760")
+            self.assertEqual(files.get("Default/System.save"), save)
+
+    def test_no_appinfo_returns_empty_overrides(self):
+        with mock.patch("sff_dd.appinfo.fetch_info",
+                        side_effect=RuntimeError("offline")):
+            self.assertEqual(cloud_sync.ufs_root_addpaths("3110760"), {})
 
 
 class PerfHelpersTest(unittest.TestCase):
