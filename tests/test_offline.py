@@ -1239,6 +1239,72 @@ class AppInfoTest(unittest.TestCase):
         self.assertEqual(plan["shared"], {"400": "9"})
         self.assertNotIn("notdigit", plan["depots"])
 
+    def test_multi_language_depots_prefer_schinese(self):
+        """0.1.51：多语言 depot 只保留偏好语言（简体中文优先，其次英文）。"""
+        app = {
+            "common": {"name": "X"},
+            "config": {"installdir": "X"},
+            "depots": {
+                "branches": {"public": {"buildid": "1"}},
+                "100": {"config": {"oslist": "windows", "language": "english"},
+                        "manifests": {"public": {"gid": "11"}}},
+                "101": {"config": {"oslist": "windows", "language": "schinese"},
+                        "manifests": {"public": {"gid": "12"}}},
+                "102": {"config": {"oslist": "windows", "language": "french"},
+                        "manifests": {"public": {"gid": "13"}}},
+                "103": {"config": {"oslist": "windows"},
+                        "manifests": {"public": {"gid": "14"}}},
+            },
+        }
+        plan = appinfo.plan_depots("1", app)
+        self.assertEqual(set(plan["depots"]), {"101", "103"})
+        self.assertTrue(any("多语言" in w for w in plan["warnings"]))
+
+    def test_multi_language_prefers_tchinese_over_english(self):
+        """0.1.51：没有简体时，繁体优先于英文。"""
+        app = {
+            "common": {"name": "X"},
+            "config": {"installdir": "X"},
+            "depots": {
+                "branches": {"public": {"buildid": "1"}},
+                "100": {"config": {"oslist": "windows", "language": "english"},
+                        "manifests": {"public": {"gid": "11"}}},
+                "101": {"config": {"oslist": "windows", "language": "tchinese"},
+                        "manifests": {"public": {"gid": "12"}}},
+            },
+        }
+        plan = appinfo.plan_depots("1", app)
+        self.assertEqual(set(plan["depots"]), {"101"})
+
+    def test_multi_language_without_preference_keeps_all(self):
+        """有 language 但既非 schinese 也非 english → 不过滤（避免误杀）。"""
+        app = {
+            "common": {"name": "X"},
+            "config": {"installdir": "X"},
+            "depots": {
+                "branches": {"public": {"buildid": "1"}},
+                "100": {"config": {"oslist": "windows", "language": "french"},
+                        "manifests": {"public": {"gid": "11"}}},
+                "101": {"config": {"oslist": "windows", "language": "german"},
+                        "manifests": {"public": {"gid": "12"}}},
+            },
+        }
+        plan = appinfo.plan_depots("1", app)
+        self.assertEqual(set(plan["depots"]), {"100", "101"})
+
+    def test_single_language_depot_not_filtered(self):
+        app = {
+            "common": {"name": "X"},
+            "config": {"installdir": "X"},
+            "depots": {
+                "branches": {"public": {"buildid": "1"}},
+                "100": {"config": {"oslist": "windows", "language": "english"},
+                        "manifests": {"public": {"gid": "11"}}},
+            },
+        }
+        plan = appinfo.plan_depots("1", app)
+        self.assertEqual(set(plan["depots"]), {"100"})
+
     def test_fetch_info_cached_within_ttl(self):
         """同一 appid 在 TTL 内只请求一次（lua 预览→导入→安装会反复查）。"""
         appinfo.clear_info_cache()
@@ -2484,6 +2550,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(seen["1_1.manifest"], set())
         self.assertEqual(seen["2_2.manifest"], {"same.bin"})
 
+    def test_choose_owners_prefers_cn_over_us(self):
+        """0.1.51：同名冲突时 CN 优先，其次 I18N/US/EN。"""
+        cn = {"GSDK_CN/Steam/gsdk.dll", "same.bin"}
+        us = {"GSDK_US/Steam/gsdk.dll", "same.bin"}
+        owner = pipeline.choose_owners([("3282301", cn), ("3282302", us)])
+        self.assertEqual(owner["same.bin"], "3282301")
+        self.assertEqual(owner["GSDK_CN/Steam/gsdk.dll"], "3282301")
+        self.assertEqual(owner["GSDK_US/Steam/gsdk.dll"], "3282302")
+
+    def test_choose_owners_falls_back_to_last_on_tie(self):
+        owner = pipeline.choose_owners([("1", {"a.bin"}), ("2", {"a.bin"})])
+        self.assertEqual(owner["a.bin"], "2")
+
+    def test_choose_owners_order_schinese_tchinese_english(self):
+        """0.1.51：简中 → 繁中 → 英文（US/EN）。"""
+        cn = {"GSDK_CN/Steam/gsdk.dll", "same.bin"}
+        tw = {"GSDK_TW/Steam/gsdk.dll", "same.bin"}
+        us = {"GSDK_US/Steam/gsdk.dll", "same.bin"}
+        self.assertEqual(
+            pipeline.choose_owners([("1", cn), ("2", tw), ("3", us)])["same.bin"],
+            "1")
+        self.assertEqual(
+            pipeline.choose_owners([("1", tw), ("2", us)])["same.bin"], "1")
+        self.assertEqual(
+            pipeline.choose_owners([("1", us), ("2", tw)])["same.bin"], "2")
+
     def test_all_depots_missing_key_raises_clear_error(self):
         """0.1.39：全部 depot 缺 key → 直接报「所有 depot 缺 depot key」。
 
@@ -3310,6 +3402,36 @@ class VerifyTest(unittest.TestCase):
             self.assertEqual(r["bad"], 0)
             self.assertTrue(any(x.get("skipped") == "shadowed"
                                 for x in r["depots"]))
+
+    def test_verify_game_prefers_cn_depot_on_conflict(self):
+        """0.1.51：同名文件冲突时 CN 版胜出（与安装的归属规则一致）。"""
+        p1, p2 = b"c" * 100, b"u" * 100
+        with tempfile.TemporaryDirectory() as td:
+            m1 = Path(td) / "1_1.manifest"
+            m1.write_bytes(_make_manifest_shared_chunk(
+                1, 1, ["GSDK_CN/Steam/gsdk.dll", "same.bin"], p1))
+            m2 = Path(td) / "2_2.manifest"
+            m2.write_bytes(_make_manifest_shared_chunk(
+                2, 2, ["GSDK_US/Steam/gsdk.dll", "same.bin"], p2))
+            game = Path(td) / "game"
+            (game / "GSDK_CN" / "Steam").mkdir(parents=True)
+            (game / "GSDK_US" / "Steam").mkdir(parents=True)
+            (game / "same.bin").write_bytes(p1)
+            (game / "GSDK_CN" / "Steam" / "gsdk.dll").write_bytes(p1)
+            (game / "GSDK_US" / "Steam" / "gsdk.dll").write_bytes(p2)
+            with mock.patch.object(
+                    verify, "find_manifest",
+                    side_effect=lambda root, d, g: m1 if str(d) == "1" else m2), \
+                    mock.patch.object(verify.library, "describe",
+                                      return_value={"game_dir": str(game)}), \
+                    mock.patch.object(verify.library, "list_acf_depots",
+                                      return_value={"1": "1", "2": "2"}), \
+                    mock.patch.object(verify.depotkeys, "get_keys",
+                                      return_value={"1": self.KEY,
+                                                    "2": self.KEY}):
+                r = verify.verify_game("100", td, repair=False)
+            self.assertEqual(r["checked"], 3)
+            self.assertEqual(r["bad"], 0)
 
 
 if __name__ == "__main__":

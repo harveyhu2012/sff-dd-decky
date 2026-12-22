@@ -22,6 +22,8 @@ __all__ = ["INFO_URL", "INFO_TTL", "fetch_info", "clear_info_cache",
            "plan_depots"]
 
 INFO_URL = "https://api.steamcmd.net/v1/info/{}"
+# 0.1.51：多语言 depot 的语言偏好（用户确认：简体中文 → 繁体中文 → 英文）
+_LANG_PREFERENCE = ("schinese", "tchinese", "english")
 # AppInfo 内存缓存 TTL（秒）：lua 预览 → 导入 → 安装 会反复查同一个 appid
 # （还有 DLC），不缓存时每次都重新打 steamcmd（实机点几次就几十秒）。
 INFO_TTL = 600.0
@@ -136,6 +138,31 @@ def plan_depots(appid, app):
             "os": oslist,
             "size": (manifests.get(branch_used) or {}).get("size"),
         }
+
+    # 0.1.51：多语言 depot 过滤 —— 出现多种 ``config.language`` 时只保留偏好语言
+    # （优先简体中文，其次英文）；没有 language 的通用 depot 始终保留；一个都
+    # 没匹配到则不过滤（避免误杀全部 depot）。
+    lang_of = {}
+    for depot_id, meta in (app.get("depots") or {}).items():
+        if not isinstance(meta, dict) or not str(depot_id).isdigit():
+            continue
+        lang = str((meta.get("config") or {}).get("language") or "").strip().lower()
+        if lang:
+            lang_of[str(depot_id)] = lang
+    if len(set(lang_of.values())) > 1:
+        chosen = set()
+        for want in _LANG_PREFERENCE:
+            chosen = {d for d, l in lang_of.items() if l == want}
+            if chosen:
+                break
+        if chosen:
+            keep = {d for d in depots if d not in lang_of or d in chosen}
+            dropped = sorted(d for d in depots if d not in keep)
+            if dropped:
+                warnings.append(
+                    "多语言 depot：保留 {}（丢弃 {}）".format(
+                        sorted(chosen & set(depots)), dropped))
+            depots = {d: v for d, v in depots.items() if d in keep}
 
     return {
         "appid": appid,

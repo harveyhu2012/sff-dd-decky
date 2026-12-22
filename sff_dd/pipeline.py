@@ -290,6 +290,50 @@ def write_depots_json(plan, stage_dir):
     return path
 
 
+def _depot_locale_rank(rels):
+    """depot 的地区/语言优先级（数值越小越优先）。
+
+    0.1.51（用户确认）：简中 → 繁中 → 英文/US → 看不出：
+      * 0 = 简体中文（GSDK_CN / schinese / simplified）
+      * 1 = 繁体中文（GSDK_TW/HK / tchinese / traditional）
+      * 2 = 国际版（GSDK_I18N / international）
+      * 3 = 美版英文（GSDK_US / english）
+      * 4 = 看不出（同 rank 按「后者胜」）
+    AppInfo 的 depot config 为空时只能靠内容目录/文件名标记。
+    """
+    text = " ".join(str(r) for r in rels).lower()
+    if ("gsdk_cn" in text or "schinese" in text or "simplified" in text
+            or "/chinese" in text):
+        return 0
+    if ("gsdk_tw" in text or "gsdk_hk" in text or "tchinese" in text
+            or "traditional" in text):
+        return 1
+    if "gsdk_i18n" in text or "international" in text:
+        return 2
+    if "gsdk_us" in text or "/english" in text:
+        return 3
+    return 4
+
+
+def choose_owners(depots_rels):
+    """给每个 rel 选「最终归属」的 depot（0.1.51）。
+
+    ``depots_rels`` = ``[(depot_id, set_of_rel), ...]``（按安装/ACF 顺序）。
+    同一 rel 出现在多个 depot（同名冲突）时：地区优先级高的胜出（CN 优先，
+    其次 I18N/US/EN）；优先级相同按「后者胜」（与落盘顺序一致）。
+    返回 ``{rel: depot_id}``。
+    """
+    winner = {}
+    for idx, (depot_id, rels) in enumerate(depots_rels or ()):
+        # -rank：数值越大越优先（CN rank0 → 0 > US rank2 → -2）；同 rank 取后者
+        base = (-_depot_locale_rank(rels), idx)
+        for rel in rels or ():
+            cur = winner.get(rel)
+            if cur is None or base >= cur[0]:
+                winner[rel] = (base, depot_id)
+    return {rel: item[1] for rel, item in winner.items()}
+
+
 def _manifest_rels(manifest_path, key_hex):
     """该 manifest 的文件相对路径集合（0.1.50 合并映射用）；读不了返回 None。"""
     try:
@@ -325,10 +369,8 @@ def download_all(plan, stage_dir, out_dir, workers=8,
             rels_by_depot = {}          # 任一 depot 读不了 → 退回不合并（宁可多下）
             break
         rels_by_depot[depot_id] = rels
-    owner = {}
-    for depot_id in usable:
-        for rel in rels_by_depot.get(depot_id) or ():
-            owner[rel] = depot_id
+    owner = choose_owners([(d, rels_by_depot.get(d) or set())
+                           for d in usable])
 
     for depot_id in sorted(plan["depots"]):
         info = plan["depots"][depot_id]

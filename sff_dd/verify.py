@@ -256,10 +256,9 @@ def verify_game(appid, steam_root, repair=True, workers=8, progress=None):
                         "manifest": manifest_path, "key": key_hex,
                         "rels": set(sizes)})
 
-    winner = {}
-    for ent in entries:
-        for rel in ent["rels"]:
-            winner[rel] = ent["depot"]
+    # 0.1.51：归属规则与安装一致（CN 优先，其次 I18N/US/EN；同优先级后者胜）
+    from . import pipeline as _pipeline
+    winner = _pipeline.choose_owners([(e["depot"], e["rels"]) for e in entries])
 
     base_bytes = 0          # 已完成 depot 的字节数（跨 depot 累加，进度条不倒退）
     for ent in entries:
