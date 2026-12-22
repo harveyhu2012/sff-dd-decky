@@ -130,9 +130,9 @@ def probe_game_dir(game_dir):
     若 exe 又被 Steam「验证完整性」写回带壳版本（有 ``.bind``），仍算 packed
     （``unpacked`` 为 False，菜单显示「脱 SteamStub 壳」）。
 
-    0.1.44：**同名 exe 已有一份脱过壳时，同名的带壳副本不算「待脱壳」**。
-    实机例子：Hades II 有 ``Ship/Hades2.exe``（已脱，带 .bak_stub）与
-    ``Release/Hades2.exe``（旧副本，仍带 .bind）——之前因此误显示「脱壳」。
+    0.1.45：不再做「同名已脱壳压掉带壳副本」过滤（0.1.44 试过，回退）——
+    只要有任何一个 exe 还带 ``.bind``（例如 Hades II 的 Release/Hades2.exe
+    旧副本），就仍然显示「脱 SteamStub 壳」，点了会把所有带壳 exe 都脱掉。
     """
     game_dir = str(game_dir)
     exes = []
@@ -151,9 +151,7 @@ def probe_game_dir(game_dir):
             "unpacked": bool(has_backup and not packed),
         })
     unpacked = [e for e in exes if e["unpacked"]]
-    unpacked_names = {os.path.basename(e["rel"]).lower() for e in unpacked}
-    packed = [e for e in exes if e["packed"]
-              and os.path.basename(e["rel"]).lower() not in unpacked_names]
+    packed = [e for e in exes if e["packed"]]
     return {
         "ok": True,
         "game_dir": game_dir,
