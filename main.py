@@ -1772,6 +1772,76 @@ def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
                 decky.logger.info("[云同步] 自动拉取已入队：%s/%s", account, appid)
 
 
+def _cloud_pull_after_install(appid):
+    """0.1.40：安装完成后立刻尝试拉一次该游戏的云存档。
+
+    背景：自动拉取扫描最久 900 秒一轮（且以前有游戏在跑时整轮跳过）；新装的
+    游戏如果在这之前被打开玩，退出时新存档会被判 local_newer 自动上传 →
+    覆盖远端旧档。装完立刻拉一次，把这个窗口缩到 0。返回是否入队了拉取任务。
+    """
+    if cloud_sync is None:
+        return False
+    conf = _cloud_conf()
+    if not _cloud_auto_enabled(conf):
+        return False
+    if not (str(conf.get("url") or "").strip()
+            and str(conf.get("username") or "").strip()):
+        return False
+    try:
+        if cloud_sync.cloudredirect_status().get("enabled"):
+            return False
+    except Exception:
+        pass
+    steam_root = detect_steam_root()
+    if not steam_root:
+        return False
+    account = _cloud_current_account(steam_root)
+    if not account:
+        return False
+    appid = str(appid)
+    try:
+        owned_map = _cloud_owned_map(steam_root, detect_sls_dir(), [appid])
+    except Exception:
+        owned_map = {}
+    if owned_map.get(appid, True) and appid not in _cloud_force_appids(conf):
+        return False                    # Steam 真拥有 → 官方云接管，不碰
+    try:
+        client = _cloud_client()
+    except Exception:
+        return False
+    try:
+        uploaded_at, manifest = cloud_sync.read_remote_manifest(
+            client, account, appid)
+    except Exception as exc:
+        decky.logger.info("[云同步] 安装后读远端清单失败 %s: %s", appid, exc)
+        return False
+    if not manifest or uploaded_at <= 0:
+        return False                    # 远端没有存档 → 没得拉
+    try:
+        saves = cloud_sync.scan_local_saves(
+            steam_root, accounts=[account], appids=[appid]) or {}
+    except Exception:
+        saves = {}
+    local = (saves.get(str(account), {}) or {}).get(appid) or {}
+    mfiles = manifest.get("files") or {}
+    remote_files = [
+        {"rel": rel, "size": int(meta.get("size") or 0),
+         "mtime": float(meta.get("mtime") or 0.0)}
+        for rel, meta in mfiles.items()
+    ]
+    try:
+        cmp_result = cloud_sync.compare_save(
+            local.get("files") or [], remote_files, manifest)
+    except Exception:
+        return False
+    if cmp_result.get("state") not in ("remote_newer", "remote_only"):
+        return False
+    if _cloud_submit(account, appid, "download", auto=True):
+        decky.logger.info("[云同步] 安装后自动拉取已入队：%s/%s", account, appid)
+        return True
+    return False
+
+
 def _cloud_watchdog_tick():
     """watchdog 一跳：检测游戏退出（自动上传）+ 周期性自动拉取扫描。"""
     if not _ensure_engine() or cloud_sync is None:
@@ -1818,22 +1888,20 @@ def _cloud_watchdog_tick():
                         decky.logger.info("[云同步] 自动上传检查失败 %s: %s", appid, exc)
     now = time.time()
     if now - float(state.get("last_pull_scan") or 0) >= _CLOUD_PULL_SCAN_SECONDS:
-        if running:
-            # 有游戏正在跑：这轮不扫（不抢 IO / 省电），等空闲了立刻补一次
-            pass
-        else:
-            state["last_pull_scan"] = now
-            updated = True
+        # 0.1.40：以前「有游戏在跑就整轮跳过」→ 玩游戏期间其它游戏永远轮不到
+        # 自动拉取；改为照常扫描，只跳过正在跑的那个 appid（见 _cloud_auto_pull_scan）
+        state["last_pull_scan"] = now
+        updated = True
+        try:
+            client = _cloud_client()
+        except Exception:
+            client = None
+        if client is not None:
             try:
-                client = _cloud_client()
-            except Exception:
-                client = None
-            if client is not None:
-                try:
-                    _cloud_auto_pull_scan(steam_root, detect_sls_dir(), client,
-                                          state, running)
-                except Exception as exc:
-                    decky.logger.info("[云同步] 自动拉取扫描失败：%s", exc)
+                _cloud_auto_pull_scan(steam_root, detect_sls_dir(), client,
+                                      state, running)
+            except Exception as exc:
+                decky.logger.info("[云同步] 自动拉取扫描失败：%s", exc)
     if updated:
         with _CLOUD_LOCK:
             _save_cloud_state(state)
@@ -2059,6 +2127,13 @@ def _run_install_job(job, appid):
                 _prune_empty_work_dir(install_work_dir(dlc_id))
             except Exception:
                 pass
+    # 0.1.40：装完立刻尝试拉一次云存档（自动同步开着 + 远端有存档 + 本地不落后）
+    # 避免「15 分钟自动扫描前开玩 → 退出时新存档覆盖远端旧档」
+    try:
+        if _cloud_pull_after_install(appid):
+            job.log("[云同步] 已入队：安装后自动拉取存档")
+    except Exception as exc:
+        decky.logger.info("[云同步] 安装后自动拉取失败 %s: %s", appid, exc)
     # install 是 InstallReport 对象，describe() 返回落盘清单行
     report = result.get("install")
     lines = (report.describe()
