@@ -219,7 +219,30 @@ Copy-Item -LiteralPath (Join-Path $src 'dist\index.js') -Destination (Join-Path 
 Write-Output ("  OK   前端 build 标记 = " + $buildId)
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
-Compress-Archive -Path $dst -DestinationPath $out -Force
+# 2026-12-22 实机教训：PS5.1 的 Compress-Archive 有两个坑——(1) 条目名用 '\' 作
+# 路径分隔符；(2) 会写目录条目（且也是 '\' 结尾）。DroidDeck 的插件安装器用 Java
+# ZipInputStream，isDirectory() 只认 '/' 结尾：反斜杠目录条目会被当成普通文件
+# 创建，后续文件条目 mkdirs() 失败 → 装插件报「无法创建插件文件夹」。
+# 改为 .NET ZipArchive 逐文件写条目：entry 名统一用 '/'，且不写任何目录条目。
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipStream = [System.IO.File]::Open($out, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+$archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+$entryCount = 0
+try {
+    $baseLen = $dst.Length + 1
+    Get-ChildItem -LiteralPath $dst -Recurse -File | ForEach-Object {
+        # zip 必须带顶层 sff-dd-decky/ 前缀（DroidDeck 安装器要求 staging 顶层只有一个文件夹）
+        $rel = 'sff-dd-decky/' + $_.FullName.Substring($baseLen).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        $entryCount++
+    }
+} finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+}
+Write-Output ("  OK   zip 条目 {0} 个（entry 名统一用 / 分隔符，无目录条目）" -f $entryCount)
 Remove-Item -LiteralPath $stage -Recurse -Force
 
 # ---------------------------------------------------------------
@@ -230,6 +253,48 @@ if ($zip.Length -lt 10KB) {
     Write-Output 'ERROR: zip 体积异常（小于 10KB），可能压缩失败'
     exit 1
 }
+
+# zip 结构自检（防回归）：
+#   - 不允许反斜杠条目（DroidDeck/Gradle 之外的解压器也会踩坑）
+#   - 不写目录条目（DroidDeck 解压器不认反斜杠目录条目）
+#   - 顶层必须只有一个 sff-dd-decky/ 文件夹
+#   - 必须有 plugin.json 与 dist/index.js
+$badNames = @()
+$dirEntries = 0
+$topDirs = @{}
+$hasManifest = $false
+$hasDist = $false
+$zipRead = [System.IO.Compression.ZipFile]::OpenRead($out)
+try {
+    foreach ($e in $zipRead.Entries) {
+        $n = $e.FullName
+        if ($n.Contains('\')) { $badNames += $n }
+        if ($n.EndsWith('/')) { $dirEntries++ }
+        $idx = $n.IndexOf('/')
+        if ($idx -le 0) { $topDirs['(bad)'] = $true } else { $topDirs[$n.Substring(0, $idx)] = $true }
+        if ($n -eq 'sff-dd-decky/plugin.json') { $hasManifest = $true }
+        if ($n -eq 'sff-dd-decky/dist/index.js') { $hasDist = $true }
+    }
+} finally {
+    $zipRead.Dispose()
+}
+if ($badNames.Count -gt 0) {
+    Write-Output ('ERROR: zip 内仍有反斜杠条目（前 3 条）：' + (($badNames | Select-Object -First 3) -join ', '))
+    exit 1
+}
+if ($dirEntries -gt 0) {
+    Write-Output ("ERROR: zip 内仍有 {0} 个目录条目（应只写文件条目）" -f $dirEntries)
+    exit 1
+}
+if ($topDirs.Keys.Count -ne 1 -or -not $topDirs.ContainsKey('sff-dd-decky')) {
+    Write-Output ('ERROR: zip 顶层目录异常：' + (($topDirs.Keys) -join ', '))
+    exit 1
+}
+if (-not $hasManifest -or -not $hasDist) {
+    Write-Output 'ERROR: zip 缺 sff-dd-decky/plugin.json 或 sff-dd-decky/dist/index.js'
+    exit 1
+}
+Write-Output ("  OK   zip 结构自检通过：{0} 个条目 / 顶层单目录 sff-dd-decky / 无反斜杠 / 无目录条目" -f $entryCount)
 Write-Output ''
 Write-Output ('打包完成: ' + $out)
 Write-Output ("  大小 {0:N0} 字节" -f $zip.Length)

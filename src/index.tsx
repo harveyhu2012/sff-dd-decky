@@ -21,7 +21,7 @@ import type { AllGameItem } from "./backend";
 
 const PLUGIN_NAME = "Sff-DroidDeck Downloader";
 // pack.ps1 打包时替换此标记（buildid，zip 文件名 == 侧栏显示）
-const BUILD_ID = "20261222-150441-2586";
+const BUILD_ID = "20261222-151740-7681";
 // 插件版本号：pack.ps1 每次打包自动 patch +1 并替换此常量
 const VERSION = "0.1.42";
 
