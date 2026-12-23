@@ -117,7 +117,20 @@ static std::string LoadNamespaceAppsFromSLSsteam() {
 static int LoadNamespaceAppsFromPluginFile(const std::string& path, bool replace = false,
                                            int* outRemoved = nullptr, int* outLoaded = nullptr) {
     std::ifstream f(path);
-    if (!f) return 0;
+    if (!f) {
+        // In authoritative (watch) mode, deleting namespace_apps.txt clears the set.
+        if (replace) {
+            int old = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_nsMutex);
+                old = static_cast<int>(g_namespaceApps.size());
+                g_namespaceApps.clear();
+            }
+            if (outRemoved) *outRemoved = old;
+            if (outLoaded) *outLoaded = 0;
+        }
+        return 0;
+    }
     std::vector<uint32_t> parsed;
     std::string line;
     while (std::getline(f, line)) {
@@ -173,7 +186,7 @@ static void WatchPluginNamespaceFile(std::string path) {
         return;
     }
     int wd = inotify_add_watch(notifyFd, watchDir.c_str(),
-                               IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+                               IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
     if (wd == -1) {
         LOG("[Linux] inotify_add_watch %s (namespace file) failed: %s",
             watchDir.c_str(), strerror(errno));
