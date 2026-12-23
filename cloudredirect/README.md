@@ -132,7 +132,9 @@ and manages `droiddeck-env`, `~/.config/CloudRedirect/*` and SLSsteam config.
   `config.yaml`; loads optional `$XDG_CONFIG_HOME/CloudRedirect/namespace_apps.txt`
   (managed by sff-dd-decky for apps that are not Steam-owned) and watches both
   files with inotify so newly installed/owned changes are picked up without
-  restarting Steam.
+  restarting Steam. When `namespace_apps.txt` exists (plugin-managed mode), it is
+  authoritative: SLS `AdditionalApps` is not merged and the in-memory set is
+  rebuilt on refresh so apps that become Steam-owned are removed.
 - `src/platform/linux/init.cpp`: `OnLoad` only runs the Steam-targeted setup when
   `/proc/self/cmdline` looks like the main Steam process (`-gamepadui` /
   `-steamdeck`); `OnUnload` likewise avoids clobbering shell/child processes.

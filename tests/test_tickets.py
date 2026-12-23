@@ -727,5 +727,56 @@ class TicketRpcTest(unittest.TestCase):
         self.assertEqual(ts._capture_raw_pair(self.sls, APP_ID), raw)
 
 
+    def test_owned_game_hidden_and_manual_actions_rejected(self):
+        with mock.patch.object(self.main, "_cloud_owned_map",
+                               return_value={str(APP_ID): True}):
+            ov = asyncio.run(self._get("get_ticket_overview"))
+            self.assertTrue(ov["ok"])
+            self.assertFalse([r for r in ov["rows"]
+                              if r["appId"] == str(APP_ID)])
+            ap = asyncio.run(self._get(
+                "apply_ticket", "", self.txt_path, "ticket", ""))
+            self.assertFalse(ap["ok"])
+            self.assertEqual(ap["code"], "steam_owned")
+            cl = asyncio.run(self._get("clear_ticket", str(APP_ID), "Test Game"))
+            self.assertEqual(cl["code"], "steam_owned")
+            ex = asyncio.run(self._get(
+                "export_ticket", str(APP_ID), "txt", self.txt_path))
+            self.assertEqual(ex["code"], "steam_owned")
+
+    def test_auto_tick_and_exit_skip_owned_game(self):
+        self.assertTrue(asyncio.run(self._get(
+            "apply_ticket", "", self.txt_path, "ticket", ""))["ok"])
+        ts.set_auto_restore(self.base, True)
+        with mock.patch.object(self.main, "_cloud_owned_map",
+                               return_value={str(APP_ID): True}):
+            self.main._ticket_auto_tick()
+            self.assertFalse(ts.load_snapshot_meta(self.base, APP_ID)["exists"])
+            with mock.patch.object(self.main.ticket_store,
+                                   "auto_capture_app") as cap:
+                self.main._ticket_process_app_exit(str(APP_ID))
+                cap.assert_not_called()
+
+
+    def test_owned_game_backups_hidden_and_restore_rejected(self):
+        self.assertTrue(asyncio.run(self._get(
+            "apply_ticket", "", self.txt_path, "ticket", ""))["ok"])
+        self.assertTrue(asyncio.run(self._get(
+            "clear_ticket", str(APP_ID), "Test Game"))["ok"])
+        bk = asyncio.run(self._get("list_ticket_backups", str(APP_ID)))
+        target = next(b for b in bk["items"]
+                      if b["kind"] == "backup" and b["hasTicket"])
+        with mock.patch.object(self.main, "_cloud_owned_map",
+                               return_value={str(APP_ID): True}):
+            bk2 = asyncio.run(self._get("list_ticket_backups", ""))
+            self.assertEqual(bk2["items"], [])
+            ov = asyncio.run(self._get("get_ticket_overview"))
+            self.assertEqual(ov["backups"], [])
+            rs = asyncio.run(self._get(
+                "restore_ticket_backup", target["id"], ""))
+            self.assertFalse(rs["ok"])
+            self.assertEqual(rs["code"], "steam_owned")
+
+
 if __name__ == "__main__":
     unittest.main()

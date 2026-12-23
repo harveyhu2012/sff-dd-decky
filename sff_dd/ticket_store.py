@@ -1129,20 +1129,27 @@ def _valid_snapshot_pair(appid, files):
     return bool(state["full"])
 
 
-def auto_capture(sls_dir, base_dir, appids=None, names=None):
+def auto_capture(sls_dir, base_dir, appids=None, names=None, exclude_appids=None):
     """扫描缓存：完整票据对 → 自动快照；并解除该 AppID 的手动清除抑制。
 
     返回内容发生变化的 AppID 列表。
     """
     names = names if isinstance(names, dict) else {}
+    exclude = set()
+    for item in exclude_appids or []:
+        try:
+            exclude.add(_norm_appid(item))
+        except TicketStoreError:
+            continue
     with _LOCK:
-        candidates = set(cache_appids(sls_dir))
+        candidates = set(cache_appids(sls_dir)) - exclude
         if appids:
             for item in appids:
                 try:
                     candidates.add(_norm_appid(item))
                 except TicketStoreError:
                     continue
+        candidates -= exclude
         changed = []
         state_dirty = False
         state_data = load_state(base_dir)
@@ -1193,12 +1200,18 @@ def auto_capture_app(sls_dir, base_dir, appid, name=""):
         return appid if changed else ""
 
 
-def auto_restore(sls_dir, base_dir, appids, names=None):
+def auto_restore(sls_dir, base_dir, appids, names=None, exclude_appids=None):
     """已装游戏中「缓存缺失/不完整 + 有完整快照」的自动补回。
 
     不覆盖已有的完整缓存，跳过被手动清除抑制的 AppID。
     """
     names = names if isinstance(names, dict) else {}
+    exclude = set()
+    for item in exclude_appids or []:
+        try:
+            exclude.add(_norm_appid(item))
+        except TicketStoreError:
+            continue
     result = {"restored": [], "errors": []}
     with _LOCK:
         state_data = load_state(base_dir)
@@ -1211,7 +1224,7 @@ def auto_restore(sls_dir, base_dir, appids, names=None):
                 appid = _norm_appid(raw_appid)
             except TicketStoreError:
                 continue
-            if appid in seen or appid in suppressed:
+            if appid in seen or appid in suppressed or appid in exclude:
                 continue
             seen.add(appid)
             try:

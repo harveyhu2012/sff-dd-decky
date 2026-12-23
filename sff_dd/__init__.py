@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """sff_dd 核心模块（原 sff-droiddeck 引擎，2026-12-20 起并入 sff-dd-decky；Phase 7 已实施）。
 
-目录（对应 docs/半移植方案.md §6 Phase 7 的目标结构）：
+目录（对应 docs/架构与落盘.md；旧版设计已归档至 HISTORY/docs/sff-dd-decky/）：
 
 ======= ============================================================
 模块     职责
@@ -33,7 +33,7 @@ pipeline.py     appid → 下载 → 落盘 总入口
     python -m sff_dd.pipeline --appid <id> --apply      # 真正落盘
     python -m unittest discover -s tests -v             # 离线自测
 
-GUI（Phase 8）：``app/main.py``（Tkinter）+ ``run.sh``（DroidDeck 脚本入口）。
+前端：``src/``（Decky 插件页面）；后端入口 ``main.py``。Tkinter 旧 GUI 只读归档在 ``sff-droiddeck/``。
 
 ``m0/m0-tools/`` 保留为验证与诊断工具；正式实现已迁移到本包。
 """

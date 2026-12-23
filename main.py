@@ -2492,6 +2492,27 @@ def _ticket_scan_installed(steam_root, sls_dir):
     return result
 
 
+def _ticket_owned_appids(steam_root, sls_dir, appids):
+    """返回 appids 中 Steam 真拥有的集合（D 授权导入/自动票据都应跳过）。"""
+    ids = [str(a) for a in (appids or []) if str(a).isdigit()]
+    if not ids:
+        return set()
+    try:
+        owned = _cloud_owned_map(steam_root, sls_dir, ids)
+    except Exception:
+        owned = {}
+    return {a for a in ids if bool((owned or {}).get(a, False))}
+
+
+def _ticket_is_owned(appid, steam_root=None, sls_dir=None):
+    appid = str(appid or "").strip()
+    if not appid.isdigit():
+        return False
+    root = steam_root if steam_root is not None else detect_steam_root()
+    sls = sls_dir if sls_dir is not None else detect_sls_dir()
+    return appid in _ticket_owned_appids(root, sls, [appid])
+
+
 def _ticket_installed_names_cached():
     """watchdog 用的已装游戏名缓存（60 秒 TTL，避免每轮都扫描全库）。"""
     global _TICKET_INSTALLED_NAMES, _TICKET_INSTALLED_AT
@@ -2500,7 +2521,11 @@ def _ticket_installed_names_cached():
         return dict(_TICKET_INSTALLED_NAMES)
     if now - _TICKET_INSTALLED_AT < _TICKET_INSTALLED_TTL and _TICKET_INSTALLED_AT:
         return dict(_TICKET_INSTALLED_NAMES)
-    names = _ticket_scan_installed(detect_steam_root(), detect_sls_dir())
+    root = detect_steam_root()
+    sls_dir = detect_sls_dir()
+    names = _ticket_scan_installed(root, sls_dir)
+    owned = _ticket_owned_appids(root, sls_dir, list(names.keys()))
+    names = {a: n for a, n in names.items() if a not in owned}
     _TICKET_INSTALLED_NAMES = dict(names)
     _TICKET_INSTALLED_AT = now
     return dict(names)
@@ -2597,12 +2622,36 @@ def _ticket_overview_build():
     steam_root = detect_steam_root()
     sls_dir = detect_sls_dir()
     base = _ticket_base_dir()
-    installed = _ticket_scan_installed(steam_root, sls_dir)
-    _TICKET_INSTALLED_NAMES = dict(installed)
-    _TICKET_INSTALLED_AT = time.time()
+    installed_all = _ticket_scan_installed(steam_root, sls_dir)
     state = ticket_store.load_state(base)
     records = ticket_store.load_records(base)
     backups = ticket_store.list_backups(base)
+    candidates = set(installed_all.keys())
+    owned = _ticket_owned_appids(steam_root, sls_dir, list(candidates))
+    extra_candidates = set()
+    try:
+        extra_candidates.update(ticket_store.cache_appids(sls_dir) or [])
+    except Exception:
+        pass
+    for item in backups:
+        aid = str(item.get("appId") or "")
+        if aid.isdigit():
+            extra_candidates.add(aid)
+    for rec in records:
+        aid = str(rec.get("appId") or "")
+        if aid.isdigit():
+            extra_candidates.add(aid)
+    extra_candidates -= candidates
+    if extra_candidates:
+        owned |= _ticket_owned_appids(
+            steam_root, sls_dir, sorted(extra_candidates))
+    installed = {a: n for a, n in installed_all.items() if a not in owned}
+    _TICKET_INSTALLED_NAMES = dict(installed)
+    _TICKET_INSTALLED_AT = time.time()
+    records = [r for r in records
+               if str(r.get("appId") or "").strip() not in owned]
+    backups = [b for b in backups
+               if str(b.get("appId") or "").strip() not in owned]
     last_by = {}
     for rec in records:
         appid = str(rec.get("appId") or "").strip()
@@ -2612,14 +2661,15 @@ def _ticket_overview_build():
     extras = []
     try:
         for appid in ticket_store.cache_appids(sls_dir):
-            if appid not in installed_ids and appid not in extras:
+            if appid not in owned and appid not in installed_ids and appid not in extras:
                 extras.append(appid)
     except Exception:
         pass
     for item in backups:
         appid = str(item.get("appId") or "")
         if (item.get("kind") == "snapshot" and appid.isdigit()
-                and appid not in installed_ids and appid not in extras):
+                and appid not in owned and appid not in installed_ids
+                and appid not in extras):
             extras.append(appid)
     suppressed = state.get("suppressed") or {}
 
@@ -2701,9 +2751,18 @@ def _ticket_auto_tick():
             return
     except Exception:
         return
-    names = _ticket_installed_names_cached()
+    root = detect_steam_root()
+    installed_all = _ticket_scan_installed(root, sls_dir)
+    ids = set(installed_all.keys())
     try:
-        changed = ticket_store.auto_capture(sls_dir, base, names=names)
+        ids.update(ticket_store.cache_appids(sls_dir) or [])
+    except Exception:
+        pass
+    owned = _ticket_owned_appids(root, sls_dir, sorted(ids))
+    names = {a: n for a, n in installed_all.items() if a not in owned}
+    try:
+        changed = ticket_store.auto_capture(
+            sls_dir, base, names=names, exclude_appids=sorted(owned))
         if changed:
             decky.logger.info("[D加密授权] 自动捕获票据快照：%s",
                               ", ".join(changed))
@@ -2711,7 +2770,8 @@ def _ticket_auto_tick():
         decky.logger.info("[D加密授权] 自动捕获失败：%s", exc)
     try:
         result = ticket_store.auto_restore(
-            sls_dir, base, list(names.keys()), names=names)
+            sls_dir, base, list(names.keys()), names=names,
+            exclude_appids=sorted(owned))
         for item in result.get("restored") or []:
             decky.logger.info("[D加密授权] 已自动恢复缓存票据：%s",
                               item.get("appId"))
@@ -2752,6 +2812,9 @@ def _ticket_process_app_exit(appid):
     except Exception:
         return
     sls_dir = detect_sls_dir()
+    if _ticket_is_owned(appid, detect_steam_root(), sls_dir):
+        decky.logger.info("[D加密授权] 跳过 Steam 已拥有游戏：%s", appid)
+        return
     names = _ticket_installed_names_cached()
     name = names.get(appid, "")
     try:
@@ -3672,11 +3735,16 @@ class Plugin:
                 ticket = ticket_auth.parse_ticket_input(
                     str(text or ""), str(path or ""))
                 steam_root = detect_steam_root()
+                sls_dir = detect_sls_dir()
+                if _ticket_is_owned(str(ticket.app_id), steam_root, sls_dir):
+                    raise ticket_store.TicketStoreError(
+                        "该游戏当前 Steam 账号已拥有，无需 D 加密授权",
+                        "steam_owned")
                 game_name = (str(name or "").strip()
                              or _ticket_game_name(str(ticket.app_id), steam_root))
                 identity_info = _ticket_current_identity(steam_root)
                 result = ticket_store.apply_ticket(
-                    ticket, detect_sls_dir(), _ticket_base_dir(),
+                    ticket, sls_dir, _ticket_base_dir(),
                     identity=str(identity or "ticket"),
                     current_steam_id=identity_info.get("steamId64") or None,
                     game_name=game_name)
@@ -3711,6 +3779,10 @@ class Plugin:
                 if not normalized.isdigit():
                     raise ticket_store.TicketStoreError(
                         "AppID 必须是正整数", "invalid_app_id")
+                if _ticket_is_owned(normalized):
+                    raise ticket_store.TicketStoreError(
+                        "该游戏当前 Steam 账号已拥有，无需 D 加密授权",
+                        "steam_owned")
                 game_name = (str(name or "").strip()
                              or _ticket_game_name(normalized))
                 result = ticket_store.clear_ticket(
@@ -3742,6 +3814,10 @@ class Plugin:
                 if not normalized.isdigit():
                     raise ticket_store.TicketStoreError(
                         "AppID 必须是正整数", "invalid_app_id")
+                if _ticket_is_owned(normalized):
+                    raise ticket_store.TicketStoreError(
+                        "该游戏当前 Steam 账号已拥有，无需 D 加密授权",
+                        "steam_owned")
                 fmt = str(format or "txt").strip().lower()
                 if fmt not in ("txt", "cw"):
                     raise ticket_store.TicketStoreError(
@@ -3794,9 +3870,18 @@ class Plugin:
             return {"ok": False, "code": "engine_missing",
                     "message": _ENGINE_ERROR, "items": []}
         try:
+            target_app = str(app_id or "").strip()
             items = await asyncio.to_thread(
                 ticket_store.list_backups, _ticket_base_dir(),
-                str(app_id or "").strip() or None)
+                target_app or None)
+            ids = sorted({str(it.get("appId") or "").strip()
+                          for it in items} - {""})
+            if ids:
+                owned = await asyncio.to_thread(
+                    _ticket_owned_appids, detect_steam_root(),
+                    detect_sls_dir(), ids)
+                items = [it for it in items
+                         if str(it.get("appId") or "").strip() not in owned]
             return _json_safe({"ok": True, "items": items})
         except ticket_store.TicketStoreError as exc:
             return {"ok": False, "code": exc.code, "message": str(exc),
@@ -3813,8 +3898,23 @@ class Plugin:
                     "message": _ENGINE_ERROR}
         try:
             def _restore():
+                base = _ticket_base_dir()
+                target = None
+                try:
+                    for item in ticket_store.list_backups(base):
+                        if str(item.get("id") or "") == str(backup_id or ""):
+                            target = item
+                            break
+                except Exception:
+                    target = None
+                if target is not None:
+                    appid = str(target.get("appId") or "")
+                    if appid and _ticket_is_owned(appid):
+                        raise ticket_store.TicketStoreError(
+                            "该游戏当前 Steam 账号已拥有，无需 D 加密授权",
+                            "steam_owned")
                 result = ticket_store.restore_backup(
-                    _ticket_base_dir(), detect_sls_dir(),
+                    base, detect_sls_dir(),
                     str(backup_id or ""), game_name=str(name or ""))
                 result["gameName"] = _ticket_game_name(result["appId"])
                 return result

@@ -4,6 +4,17 @@
 > 落盘位置按 DroidDeck + SLSsteam 实际环境改为 SLS 票据缓存。
 > 真实样本验证：`DEBUG/ticket/tickets.txt`（appid 2852190）与 `DEBUG/ticket/2358720.cw`（CW 3.0）均通过解析。
 
+## 先用大白话说
+
+有些游戏启动时会向 Steam 要一张“授权凭证”（票据）。只要用**真正拥有游戏的账号**在 SLSsteam 环境里启动并进入游戏一次，SLS 就会把这张凭证存进本机缓存（`~/.config/SLSsteam/cache/`）。之后切回**没有购买**的账号再启动游戏，SLS 会自动拿缓存的凭证来用。
+
+这个插件页负责四件事：
+
+1. 让你看到哪些游戏已经有凭证、来自谁；
+2. 可选择导入别人导出的 TXT / CW 3.0 凭证（备份或迁移用）；
+3. 导出本机凭证、清除凭证、恢复历史备份；
+4. 可选的「自动模式」：启动时兜底检查一次，之后根据 Steam 日志里的游戏退出事件更新快照；默认关闭，避免在你不想要的时候后台操作。
+
 ## 1. 机制
 
 SLSsteam（`sls-upstream/src/feats/ticket.cpp`）已内置票据缓存：
@@ -22,6 +33,8 @@ SLSsteam（`sls-upstream/src/feats/ticket.cpp`）已内置票据缓存：
   的游戏退出事件（15 秒 stat 一次，有变化才解析 `Game process removed`），只对退出的 AppID
   更新 `<runtime>/tickets/snapshots/<appid>.json`，缓存缺失/不完整时用快照补回。
   手动「清除授权」会设置抑制标记，直到再次捕获到新票据或手动恢复。
+* Steam 真拥有的游戏不参与 D 授权导入/导出/清除/恢复与自动票据：本轮列表隐藏、手动 RPC 返回
+  `steam_owned` 拒绝，自动捕获/恢复和退出监听跳过（官方 Steam/SLS 直接处理，无需插件介入）。
 
 ## 2. 授权文件格式
 
