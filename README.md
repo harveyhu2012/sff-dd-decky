@@ -24,8 +24,10 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
   - **自动授权（主线）**：真正拥有游戏的账号在 SLSsteam 启动并进入游戏一次 → SLS 自带
     `ticket.cpp` 自动落盘 `<slsDir>/cache/ticket_<appid>.yaml` 与 `encryptedTicket_<appid>.yaml`
     （AppTicket 原始字节 / 序列化 `EncryptedAppTicket` protobuf，`version: 2`）；切回未购买账号后
-    SLS 启动时自动注入/改写加密票据。插件后台 watchdog 每 10 秒自动快照完整票据，缓存缺失或
-    不完整时自动以最新快照补回（可关；手动「清除授权」会抑制自动恢复，直到再次捕获）。
+    SLS 启动时自动注入/改写加密票据（SLS 自身行为，不依赖插件后台）。
+    「自动模式」默认关闭：关闭时后台 watchdog 不启动/不扫描，手动导入导出/恢复仍可用；
+    打开后每 60 秒自动快照完整票据，并在缓存缺失或不完整时以最新快照补回
+    （手动「清除授权」会抑制自动恢复，直到再次捕获或手动恢复）。
   - **手动导入/导出（兜底/迁移）**：支持 FlSteamLua 的 TXT 与 CW 3.0（AES-256-CBC + `CWSQ` 头 +
     JSON，声明有效期 30 分钟仅作警告，不阻止应用）；扫描 `/sdcard/Download`（深度 2）里的
     `.cw` 与票据特征 `.txt`，也支持手输路径或粘贴 TXT；预览显示 AppID/所有者 SteamID/票据长度/

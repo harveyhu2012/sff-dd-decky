@@ -462,6 +462,7 @@ class TicketStoreTest(unittest.TestCase):
         self.assertNotIn(str(APP_ID), ts.load_state(self.base)["suppressed"])
 
     def test_auto_restore_does_not_overwrite_full_cache(self):
+        ts.set_auto_restore(self.base, True)
         ts.apply_ticket(self.t1, self.sls, self.base)
         ts.capture_snapshot(self.sls, self.base, APP_ID)
         ts.apply_ticket(self.t2, self.sls, self.base)
@@ -503,6 +504,8 @@ class TicketStoreTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "backup_not_found")
 
     def test_restore_empty_backup_suppresses_auto_restore(self):
+        self.assertFalse(ts.load_state(self.base)["autoRestore"])
+        ts.set_auto_restore(self.base, True)
         r1 = ts.apply_ticket(self.t1, self.sls, self.base)
         ts.capture_snapshot(self.sls, self.base, APP_ID)
         # r1 的备份是首次写入前的空状态；恢复它 = 清空，应抑制自动恢复
@@ -603,7 +606,7 @@ class TicketRpcTest(unittest.TestCase):
         self.assertEqual(ap["appId"], str(APP_ID))
         ov = asyncio.run(self._get("get_ticket_overview"))
         self.assertTrue(ov["ok"], ov)
-        self.assertTrue(ov["autoRestore"])
+        self.assertFalse(ov["autoRestore"])
         row = next(r for r in ov["rows"] if r["appId"] == str(APP_ID))
         self.assertTrue(row["installed"])
         self.assertEqual(row["status"], "full")
@@ -650,6 +653,27 @@ class TicketRpcTest(unittest.TestCase):
         self.assertFalse(pv["ok"])
         self.assertTrue(pv["message"])
 
+    def test_auto_mode_default_off_and_toggle_controls_watchdog(self):
+        ov = asyncio.run(self._get("get_ticket_overview"))
+        self.assertFalse(ov["autoRestore"])
+        self.assertTrue(asyncio.run(self._get("apply_ticket", "", self.txt_path,
+                                              "ticket", ""))["ok"])
+        # 默认关闭：tick 不做任何捕获
+        self.main._ticket_auto_tick()
+        self.assertFalse(ts.load_snapshot_meta(self.base, APP_ID)["exists"])
+        with mock.patch.object(self.main, "_start_ticket_watchdog") as start:
+            r = asyncio.run(self._get("set_ticket_auto", True))
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["autoRestore"])
+            start.assert_called_once()
+        # 打开后 tick 会捕获快照
+        self.main._ticket_auto_tick()
+        self.assertTrue(ts.load_snapshot_meta(self.base, APP_ID)["exists"])
+        r = asyncio.run(self._get("set_ticket_auto", False))
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["autoRestore"])
+        self.assertTrue(self.main._TICKET_WATCHDOG_STOP.is_set())
+
     def test_auto_tick_captures_snapshot_and_auto_restores(self):
         self.assertTrue(asyncio.run(self._get("apply_ticket", "", self.txt_path,
                                               "ticket", ""))["ok"])
@@ -659,7 +683,8 @@ class TicketRpcTest(unittest.TestCase):
                                    names={str(APP_ID): "Test Game"})
         self.assertEqual(changed, [str(APP_ID)])
         self.assertTrue(ts.clear_ticket(self.sls, self.base, APP_ID)["changed"])
-        # 解除手动清除抑制，自动恢复快照
+        # 解除手动清除抑制 + 打开自动模式，自动恢复快照
+        ts.set_auto_restore(self.base, True)
         st = ts.load_state(self.base)
         st["suppressed"].clear()
         ts._save_state(self.base, st)

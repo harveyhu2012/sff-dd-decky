@@ -2447,7 +2447,7 @@ def _list_installed():
 
 
 # ---------------- D加密授权（SLS 票据缓存 / 自动快照 / 手动导入导出） ----------------
-_TICKET_TICK_SECONDS = 10
+_TICKET_TICK_SECONDS = 60
 _TICKET_WATCHDOG_STOP = threading.Event()
 _TICKET_WATCHDOG_THREAD = None
 _TICKET_INSTALLED_NAMES = {}
@@ -2515,7 +2515,7 @@ def _ticket_scan_installed(steam_root, sls_dir):
 
 
 def _ticket_installed_names_cached():
-    """watchdog 用的已装游戏名缓存（60 秒 TTL，避免每 10 秒扫描全库）。"""
+    """watchdog 用的已装游戏名缓存（60 秒 TTL，避免每轮都扫描全库）。"""
     global _TICKET_INSTALLED_NAMES, _TICKET_INSTALLED_AT
     now = time.time()
     if _TICKET_INSTALLED_NAMES and (now - _TICKET_INSTALLED_AT) < _TICKET_INSTALLED_TTL:
@@ -2706,7 +2706,7 @@ def _ticket_overview_build():
         "baseDir": base,
         "currentAccount": str(identity.get("accountId") or ""),
         "currentSteamId64": str(identity.get("steamId64") or ""),
-        "autoRestore": bool(state.get("autoRestore", True)),
+        "autoRestore": bool(state.get("autoRestore", False)),
         "rows": rows,
         "backups": backups[:60],
         "records": records[:50],
@@ -2718,6 +2718,11 @@ def _ticket_auto_tick():
         return
     sls_dir = detect_sls_dir()
     base = _ticket_base_dir()
+    try:
+        if not bool(ticket_store.load_state(base).get("autoRestore", False)):
+            return
+    except Exception:
+        return
     names = _ticket_installed_names_cached()
     try:
         changed = ticket_store.auto_capture(sls_dir, base, names=names)
@@ -2739,24 +2744,27 @@ def _ticket_auto_tick():
         decky.logger.info("[D加密授权] 自动恢复检查失败：%s", exc)
 
 
-def _ticket_watchdog_loop():
-    while not _TICKET_WATCHDOG_STOP.is_set():
+def _ticket_watchdog_loop(stop_event):
+    while not stop_event.is_set():
         try:
             _ticket_auto_tick()
         except Exception as exc:
             decky.logger.info("[D加密授权] watchdog tick 异常：%s", exc)
-        if _TICKET_WATCHDOG_STOP.wait(_TICKET_TICK_SECONDS):
+        if stop_event.wait(_TICKET_TICK_SECONDS):
             break
 
 
 def _start_ticket_watchdog():
-    global _TICKET_WATCHDOG_THREAD
+    global _TICKET_WATCHDOG_THREAD, _TICKET_WATCHDOG_STOP
     if (_TICKET_WATCHDOG_THREAD is not None
-            and _TICKET_WATCHDOG_THREAD.is_alive()):
+            and _TICKET_WATCHDOG_THREAD.is_alive()
+            and not _TICKET_WATCHDOG_STOP.is_set()):
         return
-    _TICKET_WATCHDOG_STOP.clear()
+    _TICKET_WATCHDOG_STOP = threading.Event()
+    stop_event = _TICKET_WATCHDOG_STOP
     _TICKET_WATCHDOG_THREAD = threading.Thread(
-        target=_ticket_watchdog_loop, name="sff-ticket-watchdog", daemon=True)
+        target=_ticket_watchdog_loop, args=(stop_event,),
+        name="sff-ticket-watchdog", daemon=True)
     _TICKET_WATCHDOG_THREAD.start()
 
 
@@ -3006,11 +3014,19 @@ class Plugin:
             decky.logger.info("云同步 watchdog 已启动（周期 %s 秒）", _CLOUD_TICK_SECONDS)
         except Exception:
             decky.logger.exception("start cloud watchdog failed")
-        # D加密授权：自动捕获 SLS 票据缓存 + 缓存缺失时自动恢复
+        # D加密授权：自动模式默认关闭（不启动 watchdog）；开启后每 60 秒自动捕获/恢复
         try:
-            _start_ticket_watchdog()
-            decky.logger.info("D加密授权 watchdog 已启动（周期 %s 秒）",
-                              _TICKET_TICK_SECONDS)
+            if _ensure_engine() and ticket_store is not None:
+                auto_on = bool(
+                    ticket_store.load_state(_ticket_base_dir()).get(
+                        "autoRestore", False))
+                if auto_on:
+                    _start_ticket_watchdog()
+                    decky.logger.info(
+                        "D加密授权 自动模式已开启（周期 %s 秒）",
+                        _TICKET_TICK_SECONDS)
+                else:
+                    decky.logger.info("D加密授权 自动模式默认关闭（后台 watchdog 未启动）")
         except Exception:
             decky.logger.exception("start ticket watchdog failed")
 
@@ -3939,6 +3955,10 @@ class Plugin:
         try:
             value = await asyncio.to_thread(
                 ticket_store.set_auto_restore, _ticket_base_dir(), bool(enabled))
+            if value:
+                _start_ticket_watchdog()
+            else:
+                _TICKET_WATCHDOG_STOP.set()
             return {"ok": True, "autoRestore": bool(value)}
         except Exception as exc:
             decky.logger.exception("set_ticket_auto failed")

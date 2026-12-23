@@ -394,13 +394,15 @@ export function DenuvoPage() {
     setBusy(true);
     clearBanners();
     try {
-      const next = !(data?.autoRestore ?? true);
+      const next = !(data?.autoRestore ?? false);
       const r = await setTicketAuto(next);
       if (!r.ok) {
         setErrMsg("设置失败：" + (r.message ?? "未知错误"));
         return;
       }
-      setMsg("自动恢复已" + (next ? "打开" : "关闭"));
+      setMsg(next
+        ? "自动模式已打开：后台每 60 秒自动捕获并补回缺失缓存"
+        : "自动模式已关闭：后台 watchdog 已停止，手动导入/导出/恢复仍可用");
       refresh();
     } catch (e) {
       setErrMsg("设置失败：" + String(e));
@@ -440,7 +442,7 @@ export function DenuvoPage() {
   const rows = data?.rows ?? [];
   const backups = data?.backups ?? [];
   const records = data?.records ?? [];
-  const autoRestore = data?.autoRestore ?? true;
+  const autoRestore = data?.autoRestore ?? false;
 
   return (
     <div style={{ padding: "4px 20px" }}>
@@ -462,8 +464,9 @@ export function DenuvoPage() {
       <Column style={{ gap: 6, marginBottom: 10 }}>
         <Muted>
           用真正拥有 D 加密游戏的账号在 SLS 启动并进入游戏一次，SLS 会把 AppTicket / ETicket
-          写入缓存；切回未购买账号后启动游戏会自动复用。插件后台每 10 秒自动快照完整票据，
-          并在缓存缺失时自动补回（可关）。
+          写入缓存；切回未购买账号后启动游戏会自动复用（SLS 自身行为，不依赖本开关）。
+          本页「自动模式」默认关闭：开启后后台每 60 秒自动快照完整票据，并在缓存缺失时自动补回；
+          关闭时不做后台扫描（手动导入/导出/恢复仍可用）。
         </Muted>
         <Row style={{ flexWrap: "wrap", gap: 8 }}>
           <ActionButton
@@ -471,7 +474,7 @@ export function DenuvoPage() {
             disabled={busy}
             onClick={() => void doToggleAuto()}
           >
-            <FaSyncAlt /> 自动恢复：{autoRestore ? "开" : "关"}
+            <FaSyncAlt /> 自动模式：{autoRestore ? "开" : "关"}
           </ActionButton>
           <ActionButton
             onClick={() => { setImportOpen((v) => !v); clearBanners(); }}

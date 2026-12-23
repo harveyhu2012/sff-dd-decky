@@ -491,7 +491,7 @@ def _state_path(base_dir):
 
 
 def _default_state():
-    return {"autoRestore": True, "suppressed": {}}
+    return {"autoRestore": False, "suppressed": {}}
 
 
 def load_state(base_dir):
@@ -1174,7 +1174,7 @@ def auto_restore(sls_dir, base_dir, appids, names=None):
     result = {"restored": [], "errors": []}
     with _LOCK:
         state_data = load_state(base_dir)
-        if not state_data.get("autoRestore", True):
+        if not state_data.get("autoRestore", False):
             return result
         suppressed = state_data.get("suppressed") or {}
         seen = set()
