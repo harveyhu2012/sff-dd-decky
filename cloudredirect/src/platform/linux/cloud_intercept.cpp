@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include <sstream>
 #include <pwd.h>
 #include <unistd.h>
@@ -111,10 +112,13 @@ static std::string LoadNamespaceAppsFromSLSsteam() {
 }
 
 // Optional DroidDeck plugin-managed whitelist: one AppID per line, '#' comments.
-static int LoadNamespaceAppsFromPluginFile(const std::string& path) {
+// When the plugin manages this file it is authoritative: replace=true rebuilds
+// the set (so apps that become Steam-owned are removed on the next refresh).
+static int LoadNamespaceAppsFromPluginFile(const std::string& path, bool replace = false,
+                                           int* outRemoved = nullptr, int* outLoaded = nullptr) {
     std::ifstream f(path);
     if (!f) return 0;
-    int added = 0;
+    std::vector<uint32_t> parsed;
     std::string line;
     while (std::getline(f, line)) {
         size_t start = line.find_first_not_of(" \t\r\n");
@@ -126,9 +130,32 @@ static int LoadNamespaceAppsFromPluginFile(const std::string& path) {
         char* endp = nullptr;
         unsigned long val = strtoul(s.c_str(), &endp, 10);
         if (endp == s.c_str() || *endp != '\0' || val == 0 || val > 0xFFFFFFFFUL) continue;
-        std::lock_guard<std::mutex> lock(g_nsMutex);
-        if (g_namespaceApps.insert(static_cast<uint32_t>(val)).second) ++added;
+        parsed.push_back(static_cast<uint32_t>(val));
     }
+    int added = 0;
+    int removed = 0;
+    int loaded = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_nsMutex);
+        if (replace) {
+            std::unordered_set<uint32_t> next(parsed.begin(), parsed.end());
+            for (uint32_t v : g_namespaceApps) {
+                if (!next.count(v)) ++removed;
+            }
+            for (uint32_t v : next) {
+                if (!g_namespaceApps.count(v)) ++added;
+            }
+            g_namespaceApps.swap(next);
+            loaded = static_cast<int>(g_namespaceApps.size());
+        } else {
+            for (uint32_t v : parsed) {
+                if (g_namespaceApps.insert(v).second) ++added;
+            }
+            loaded = static_cast<int>(g_namespaceApps.size());
+        }
+    }
+    if (outRemoved) *outRemoved = removed;
+    if (outLoaded) *outLoaded = loaded;
     return added;
 }
 
@@ -170,10 +197,11 @@ static void WatchPluginNamespaceFile(std::string path) {
             p += sizeof(inotify_event) + ev->len;
         }
         if (!hit) continue;
-        int added = LoadNamespaceAppsFromPluginFile(path);
-        if (added > 0) {
-            LOG("[Linux] namespace_apps.txt change: registered %d new app(s)", added);
-        }
+        int removed = 0;
+        int loaded = 0;
+        int added = LoadNamespaceAppsFromPluginFile(path, true, &removed, &loaded);
+        LOG("[Linux] namespace_apps.txt change: authoritative list now %d app(s) "
+            "(added=%d, removed=%d)", loaded, added, removed);
     }
 
     inotify_rm_watch(notifyFd, wd);
@@ -357,18 +385,32 @@ void InitLinux() {
         g_accountId.store(accountId, std::memory_order_release);
     }
 
-    // Load namespace apps from SLSsteam config and watch for changes.
-    std::string watchedPath = LoadNamespaceAppsFromSLSsteam();
-    if (!watchedPath.empty()) {
-        std::thread(WatchSLSsteamConfig, watchedPath).detach();
-    }
+    // DroidDeck plugin-managed namespace list. When present, namespace_apps.txt is
+    // authoritative (the plugin already filters out Steam-owned games); do NOT merge
+    // SLSsteam config.yaml AdditionalApps, which has no ownership filter.
     std::string pluginNamespacePath =
         XdgConfigHome() + "/CloudRedirect/namespace_apps.txt";
-    int pluginAdded = LoadNamespaceAppsFromPluginFile(pluginNamespacePath);
-    if (pluginAdded > 0) {
-        LOG("[Linux] Loaded %d apps from CloudRedirect namespace_apps.txt", pluginAdded);
+    bool pluginManaged = (access(pluginNamespacePath.c_str(), F_OK) == 0);
+    if (pluginManaged) {
+        int removed = 0;
+        int loaded = 0;
+        int added = LoadNamespaceAppsFromPluginFile(
+            pluginNamespacePath, true, &removed, &loaded);
+        LOG("[Linux] Plugin-managed authoritative namespace list: %d app(s) "
+            "from %s (added=%d, removed=%d)",
+            loaded, pluginNamespacePath.c_str(), added, removed);
+        std::thread(WatchPluginNamespaceFile, pluginNamespacePath).detach();
+    } else {
+        // Standalone Linux fallback: SLSsteam AdditionalApps whitelist.
+        std::string watchedPath = LoadNamespaceAppsFromSLSsteam();
+        if (!watchedPath.empty()) {
+            std::thread(WatchSLSsteamConfig, watchedPath).detach();
+        }
+        int pluginAdded = LoadNamespaceAppsFromPluginFile(pluginNamespacePath);
+        if (pluginAdded > 0) {
+            LOG("[Linux] Loaded %d apps from CloudRedirect namespace_apps.txt", pluginAdded);
+        }
     }
-    std::thread(WatchPluginNamespaceFile, pluginNamespacePath).detach();
 }
 
 bool IsNamespaceApp(uint32_t appId) {

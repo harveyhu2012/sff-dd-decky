@@ -1,0 +1,61 @@
+name: build-cloudredirect
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/build-cr
+      - master
+    paths:
+      - 'cloudredirect/**'
+      - '.github/workflows/build-cloudredirect.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-linux-gnu gcc-aarch64-linux-gnu cmake ninja-build curl
+      - name: Build protobuf-lite 3.15.3 (aarch64 static PIC)
+        run: |
+          set -e
+          curl -fsSL -o /tmp/pb.tar.gz https://github.com/protocolbuffers/protobuf/releases/download/v3.15.3/protobuf-cpp-3.15.3.tar.gz
+          mkdir -p /tmp/pb-src
+          tar -xzf /tmp/pb.tar.gz -C /tmp/pb-src --strip-components=2
+          cat > /tmp/toolchain.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          EOF
+          cmake -S /tmp/pb-src/cmake -B /tmp/pb-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_PROTOC_BINARIES=OFF \
+            -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+            -Dprotobuf_BUILD_LIBPROTOC=OFF \
+            -Dprotobuf_INSTALL=OFF
+          cmake --build /tmp/pb-build --target libprotobuf-lite -j 4
+      - name: Build cloud_redirect.so
+        run: |
+          set -e
+          cmake -S cloudredirect -B /tmp/cr-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCR_PB_INCLUDE_DIR=/tmp/pb-src/src \
+            -DCR_PB_LITE_LIB=/tmp/pb-build/libprotobuf-lite.a
+          cmake --build /tmp/cr-build --target cloud_redirect -j 4
+          file /tmp/cr-build/cloud_redirect.so
+          ls -l /tmp/cr-build/cloud_redirect.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud_redirect-so
+          path: /tmp/cr-build/cloud_redirect.so
+          if-no-files-found: error
