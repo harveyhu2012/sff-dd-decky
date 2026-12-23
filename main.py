@@ -38,7 +38,7 @@ import job_manager
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
 _ENGINE_EXPECTED = ("register", "lua_parse", "lua_sources", "manifest_sources",
-                    "verify", "steamstub")  # 新版引擎必须含的模块（升级完整性检查）
+                    "verify", "steamstub", "ticket_auth", "ticket_store")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
@@ -48,6 +48,8 @@ sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 sff_verify = None
 steamstub = None                    # 0.1.42：SteamStub 壳检测 / 脱壳（sff_dd/steamstub.py）
+ticket_auth = None                  # D 加密授权文件解析/导出（sff_dd/ticket_auth.py）
+ticket_store = None                 # SLS 票据缓存 / 自动快照恢复（sff_dd/ticket_store.py）
 
 
 def _ensure_engine():
@@ -63,6 +65,7 @@ def _ensure_engine():
     global storesearch, uninstaller
     global sff_verify
     global steamstub
+    global ticket_auth, ticket_store
     if _engine_loaded:
         return True
     with _ENGINE_LOCK:
@@ -87,7 +90,9 @@ def _ensure_engine():
                                 depotkeys, installer, library as sff_library,
                                 lua_parse, lua_sources, manifest as sff_manifest,
                                 manifest_ids, manifest_sources, pipeline,
-                                register, steamstub, storesearch, uninstaller,
+                                register, steamstub, storesearch,
+                                ticket_auth, ticket_store,
+                                uninstaller,
                                 verify as sff_verify)
             _ENGINE_ERROR = ""
             _engine_loaded = True
@@ -106,6 +111,7 @@ def _ensure_engine():
             sff_library = sff_manifest = manifest_ids = pipeline = None
             storesearch = uninstaller = sff_verify = None
             steamstub = None
+            ticket_auth = ticket_store = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
             try:
                 with open(os.path.join(_PLUGIN_DIR, "engine_import_error.log"),
@@ -2060,6 +2066,59 @@ def _steam_owned_state(pinned_depots, app_depots, cloud_enabled=False):
     return True
 
 
+def _current_steam_account(steam_root):
+    """当前登录的 Steam 账号（userdata 下的账号目录名）；判断不出返回空串。
+
+    顺序：config/loginusers.vdf 里 MostRecent=1 的 SteamID64（减去 76561197960265728
+    得到账号 ID）→ userdata 里 config/localconfig.vdf 最近修改的账号。
+    """
+    root = str(steam_root or "")
+    if not root or not os.path.isdir(os.path.join(root, "userdata")):
+        return ""
+    try:
+        from sff_dd import vdf as _vdf
+    except Exception:
+        _vdf = None
+    if _vdf is not None:
+        path = os.path.join(root, "config", "loginusers.vdf")
+        try:
+            data = _vdf.load(path) if os.path.isfile(path) else None
+        except Exception:
+            data = None
+        users = _vdf_child(data, "users")
+        if isinstance(users, dict):
+            for sid, node in users.items():
+                if not isinstance(node, dict):
+                    continue
+                if str(node.get("MostRecent") or "").strip() != "1":
+                    continue
+                try:
+                    sid_int = int(str(sid))
+                except (TypeError, ValueError):
+                    continue
+                if sid_int <= 76561197960265728:
+                    continue
+                acc = str(sid_int - 76561197960265728)
+                if os.path.isdir(os.path.join(root, "userdata", acc)):
+                    return acc
+    best, best_mtime = "", 0.0
+    try:
+        names = sorted(os.listdir(os.path.join(root, "userdata")))
+    except OSError:
+        return ""
+    for name in names:
+        if not name.isdigit():
+            continue
+        cfg = os.path.join(root, "userdata", name, "config", "localconfig.vdf")
+        try:
+            mtime = os.path.getmtime(cfg)
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best, best_mtime = name, mtime
+    return best
+
+
 def _cloud_owned_map(steam_root, sls_dir, appids):
     """``{appid: bool}``；True = 视作 Steam 真拥有（官方云接管 → 方案 B 不接管）。
 
@@ -2365,6 +2424,328 @@ def _list_installed():
         return {"ok": False, "message": str(exc)}
 
 
+# ---------------- D加密授权（SLS 票据缓存 / 自动快照 / 手动导入导出） ----------------
+_TICKET_TICK_SECONDS = 60
+_TICKET_WATCHDOG_STOP = threading.Event()
+_TICKET_WATCHDOG_THREAD = None
+_TICKET_INSTALLED_NAMES = {}
+_TICKET_INSTALLED_AT = 0.0
+_TICKET_INSTALLED_TTL = 60.0
+_TICKET_EXPORT_DIRNAME = "sff-denuvo"
+_TICKET_NOTICE = ("已写入 SLS 票据缓存：退出并重新启动游戏即可生效"
+                  "（若仍未生效，再重启 Steam）。")
+
+
+def _ticket_base_dir():
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "tickets")
+
+
+def _ticket_scan_dirs():
+    try:
+        return list(_candidate_lua_dirs())
+    except Exception:
+        return []
+
+
+def _ticket_current_identity(steam_root=None):
+    """当前登录的 Steam 账号（来自 loginusers.vdf MostRecent / userdata 兜底）。"""
+    root = steam_root or detect_steam_root()
+    account = ""
+    if root:
+        try:
+            account = str(_current_steam_account(root) or "").strip()
+        except Exception:
+            account = ""
+    if account.isdigit():
+        return {"accountId": account,
+                "steamId64": str(int(account) + 76561197960265728)}
+    return {"accountId": "", "steamId64": ""}
+
+
+def _ticket_game_name(appid, steam_root=None):
+    try:
+        root = steam_root or detect_steam_root()
+        if root and sff_library is not None:
+            info = sff_library.describe(str(appid), root)
+            name = str((info or {}).get("name") or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return ""
+
+
+def _ticket_scan_installed(steam_root, sls_dir):
+    """返回 {appid: name}（已装游戏，按库扫描顺序）。"""
+    if not steam_root or sff_library is None:
+        return {}
+    try:
+        items = sff_library.list_installed(steam_root, sls_dir) or []
+    except Exception:
+        decky.logger.exception("ticket scan installed failed")
+        return {}
+    result = {}
+    for item in items:
+        appid = str((item or {}).get("appid") or "").strip()
+        if appid.isdigit() and appid not in result:
+            result[appid] = str((item or {}).get("name") or "").strip()
+    return result
+
+
+def _ticket_installed_names_cached():
+    """watchdog 用的已装游戏名缓存（60 秒 TTL，避免每轮都扫描全库）。"""
+    global _TICKET_INSTALLED_NAMES, _TICKET_INSTALLED_AT
+    now = time.time()
+    if _TICKET_INSTALLED_NAMES and (now - _TICKET_INSTALLED_AT) < _TICKET_INSTALLED_TTL:
+        return dict(_TICKET_INSTALLED_NAMES)
+    if now - _TICKET_INSTALLED_AT < _TICKET_INSTALLED_TTL and _TICKET_INSTALLED_AT:
+        return dict(_TICKET_INSTALLED_NAMES)
+    names = _ticket_scan_installed(detect_steam_root(), detect_sls_dir())
+    _TICKET_INSTALLED_NAMES = dict(names)
+    _TICKET_INSTALLED_AT = now
+    return dict(names)
+
+
+def _ticket_export_default_path(appid, fmt):
+    appid = str(appid)
+    filename = ("tickets.txt" if fmt == "txt" else "{}.cw".format(appid))
+    for base in ("/sdcard/Download", "/storage/emulated/0/Download",
+                 os.path.join(HOME, "Download")):
+        if not os.path.isdir(base):
+            continue
+        target = os.path.join(base, _TICKET_EXPORT_DIRNAME, appid)
+        try:
+            os.makedirs(target, exist_ok=True)
+            if os.access(target, os.W_OK):
+                return os.path.join(target, filename)
+        except OSError:
+            continue
+    target = os.path.join(_ticket_base_dir(), "exports", appid)
+    os.makedirs(target, exist_ok=True)
+    return os.path.join(target, filename)
+
+
+def _ticket_preview(text="", path="", steam_root=None, sls_dir=None):
+    """解析授权输入并汇总当前缓存/身份选项/警告（RPC 与测试共用）。"""
+    root = steam_root if steam_root is not None else detect_steam_root()
+    sls = sls_dir if sls_dir is not None else detect_sls_dir()
+    ticket = ticket_auth.parse_ticket_input(text, path)
+    summary = ticket_auth.ticket_summary(ticket)
+    current = ticket_store.read_cache_state(sls, str(ticket.app_id))
+    identity = _ticket_current_identity(root)
+    existing_yaml = str(current.get("yamlSteamId") or "")
+    owner_id = str(ticket.steam_id)
+    identity_options = {
+        "ticket": {
+            "steamId": owner_id, "available": True,
+            "label": "票据所有者",
+        },
+        "preserve": {
+            "steamId": existing_yaml or owner_id,
+            "available": bool(existing_yaml),
+            "label": ("保留现有缓存身份" if existing_yaml
+                      else "保留现有缓存身份（当前无缓存身份）"),
+        },
+        "current": {
+            "steamId": str(identity.get("steamId64") or ""),
+            "available": bool(identity.get("steamId64")),
+            "label": "当前登录账号",
+        },
+    }
+    warnings = []
+    if summary.get("expired"):
+        warnings.append(
+            "CW 授权文件已过期（声明的有效期已过）。仍可应用，"
+            "是否生效需实际启动游戏验证。")
+    status = str(current.get("status") or "none")
+    if status == "full":
+        current_owner = str(current.get("ownerSteamId") or "")
+        if current_owner and current_owner != owner_id:
+            warnings.append(
+                "现有缓存票据属于另一个账号（{}），应用后会被替换为导入的票据。"
+                .format(current_owner))
+        elif current.get("identityMismatch"):
+            warnings.append(
+                "现有缓存的游戏可见身份（{}）与票据所有者（{}）不同；"
+                "应用前可选择身份策略。".format(
+                    current.get("yamlSteamId") or "-", current_owner or "-"))
+    elif status == "partial":
+        warnings.append("现有缓存不完整；应用后会补齐为两份票据。")
+    elif status == "invalid":
+        warnings.append("现有缓存无效：{}；应用后会覆盖。".format(
+            current.get("error") or "未知原因"))
+    if (current.get("identityMismatch") and identity.get("steamId64")
+            and str(identity.get("steamId64")) != owner_id):
+        warnings.append(
+            "当前登录账号 SteamID64 为 {}，票据所有者 SteamID 为 {}；"
+            "默认按票据所有者写入。".format(
+                identity.get("steamId64"), owner_id))
+    return {
+        "ok": True,
+        "ticket": summary,
+        "current": current,
+        "identityOptions": identity_options,
+        "defaultIdentity": "ticket",
+        "warnings": warnings,
+        "currentAccount": str(identity.get("accountId") or ""),
+        "currentSteamId64": str(identity.get("steamId64") or ""),
+    }
+
+
+def _ticket_overview_build():
+    global _TICKET_INSTALLED_NAMES, _TICKET_INSTALLED_AT
+    steam_root = detect_steam_root()
+    sls_dir = detect_sls_dir()
+    base = _ticket_base_dir()
+    installed = _ticket_scan_installed(steam_root, sls_dir)
+    _TICKET_INSTALLED_NAMES = dict(installed)
+    _TICKET_INSTALLED_AT = time.time()
+    state = ticket_store.load_state(base)
+    records = ticket_store.load_records(base)
+    backups = ticket_store.list_backups(base)
+    last_by = {}
+    for rec in records:
+        appid = str(rec.get("appId") or "").strip()
+        if appid and appid not in last_by:
+            last_by[appid] = rec
+    installed_ids = set(installed.keys())
+    extras = []
+    try:
+        for appid in ticket_store.cache_appids(sls_dir):
+            if appid not in installed_ids and appid not in extras:
+                extras.append(appid)
+    except Exception:
+        pass
+    for item in backups:
+        appid = str(item.get("appId") or "")
+        if (item.get("kind") == "snapshot" and appid.isdigit()
+                and appid not in installed_ids and appid not in extras):
+            extras.append(appid)
+    suppressed = state.get("suppressed") or {}
+
+    def _row(appid, is_installed, fallback_name):
+        st = ticket_store.read_cache_state(sls_dir, appid)
+        snap = ticket_store.load_snapshot_meta(base, appid)
+        last = last_by.get(appid)
+        source = ""
+        if st.get("full"):
+            if isinstance(last, dict):
+                op = str(last.get("operation") or "")
+                src = str(last.get("source") or "")
+                if op == "apply":
+                    source = "manual" if src in ("txt", "cw") else "auto"
+                elif op == "auto_restore":
+                    source = "auto_restore"
+                elif op == "restore":
+                    source = "restored"
+                else:
+                    source = "cache"
+            elif snap.get("exists"):
+                source = "auto"
+            else:
+                source = "cache"
+        name = str(fallback_name or "").strip()
+        if not name and isinstance(last, dict):
+            name = str(last.get("gameName") or "").strip()
+        if not name:
+            name = str(snap.get("gameName") or "").strip()
+        if not name and not is_installed:
+            name = _ticket_game_name(appid, steam_root)
+        return {
+            "appId": appid,
+            "name": name,
+            "installed": bool(is_installed),
+            "status": str(st.get("status") or "none"),
+            "full": bool(st.get("full")),
+            "error": str(st.get("error") or ""),
+            "ownerSteamId": str(st.get("ownerSteamId") or ""),
+            "yamlSteamId": str(st.get("yamlSteamId") or ""),
+            "identityMismatch": bool(st.get("identityMismatch")),
+            "ticket": dict(st.get("ticket") or {}),
+            "encryptedTicket": dict(st.get("encryptedTicket") or {}),
+            "source": source,
+            "lastRecord": last if isinstance(last, dict) else None,
+            "snapshot": snap,
+            "suppressed": appid in suppressed,
+            "inCache": bool(st.get("status") not in ("none",)),
+        }
+
+    rows = []
+    for appid, name in installed.items():
+        rows.append(_row(appid, True, name))
+    for appid in extras:
+        rows.append(_row(appid, False, ""))
+    identity = _ticket_current_identity(steam_root)
+    return {
+        "ok": True,
+        "steamRoot": str(steam_root or ""),
+        "slsDir": str(sls_dir or ""),
+        "cacheDir": str(ticket_store.cache_dir(sls_dir)),
+        "baseDir": base,
+        "currentAccount": str(identity.get("accountId") or ""),
+        "currentSteamId64": str(identity.get("steamId64") or ""),
+        "autoRestore": bool(state.get("autoRestore", False)),
+        "rows": rows,
+        "backups": backups[:60],
+        "records": records[:50],
+    }
+
+
+def _ticket_auto_tick():
+    if not _ensure_engine() or ticket_store is None or ticket_auth is None:
+        return
+    sls_dir = detect_sls_dir()
+    base = _ticket_base_dir()
+    try:
+        if not bool(ticket_store.load_state(base).get("autoRestore", False)):
+            return
+    except Exception:
+        return
+    names = _ticket_installed_names_cached()
+    try:
+        changed = ticket_store.auto_capture(sls_dir, base, names=names)
+        if changed:
+            decky.logger.info("[D加密授权] 自动捕获票据快照：%s",
+                              ", ".join(changed))
+    except Exception as exc:
+        decky.logger.info("[D加密授权] 自动捕获失败：%s", exc)
+    try:
+        result = ticket_store.auto_restore(
+            sls_dir, base, list(names.keys()), names=names)
+        for item in result.get("restored") or []:
+            decky.logger.info("[D加密授权] 已自动恢复缓存票据：%s",
+                              item.get("appId"))
+        for item in result.get("errors") or []:
+            decky.logger.info("[D加密授权] 自动恢复失败 %s：%s",
+                              item.get("appId"), item.get("message"))
+    except Exception as exc:
+        decky.logger.info("[D加密授权] 自动恢复检查失败：%s", exc)
+
+
+def _ticket_watchdog_loop(stop_event):
+    while not stop_event.is_set():
+        try:
+            _ticket_auto_tick()
+        except Exception as exc:
+            decky.logger.info("[D加密授权] watchdog tick 异常：%s", exc)
+        if stop_event.wait(_TICKET_TICK_SECONDS):
+            break
+
+
+def _start_ticket_watchdog():
+    global _TICKET_WATCHDOG_THREAD, _TICKET_WATCHDOG_STOP
+    if (_TICKET_WATCHDOG_THREAD is not None
+            and _TICKET_WATCHDOG_THREAD.is_alive()
+            and not _TICKET_WATCHDOG_STOP.is_set()):
+        return
+    _TICKET_WATCHDOG_STOP = threading.Event()
+    stop_event = _TICKET_WATCHDOG_STOP
+    _TICKET_WATCHDOG_THREAD = threading.Thread(
+        target=_ticket_watchdog_loop, args=(stop_event,),
+        name="sff-ticket-watchdog", daemon=True)
+    _TICKET_WATCHDOG_THREAD.start()
+
+
 # ---------------- key 池（depotkeys.db）后台刷新 ----------------
 # 设置页按钮 → start_key_pool_refresh 起后台线程下载 JSON 并重建 SQLite；
 # 前端轮询 key_pool_refresh_status 显示阶段/百分比（下载 66MB 需要 15–60 秒）。
@@ -2598,8 +2979,24 @@ class Plugin:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
             decky.logger.info("SFF Deck backend started（引擎已加载）")
+        # D加密授权：自动模式默认关闭（不启动 watchdog）；开启后每 60 秒自动捕获/恢复
+        try:
+            if _ensure_engine() and ticket_store is not None:
+                auto_on = bool(
+                    ticket_store.load_state(_ticket_base_dir()).get(
+                        "autoRestore", False))
+                if auto_on:
+                    _start_ticket_watchdog()
+                    decky.logger.info(
+                        "D加密授权 自动模式已开启（周期 %s 秒）",
+                        _TICKET_TICK_SECONDS)
+                else:
+                    decky.logger.info("D加密授权 自动模式默认关闭（后台 watchdog 未启动）")
+        except Exception:
+            decky.logger.exception("start ticket watchdog failed")
 
     async def _unload(self):
+        _TICKET_WATCHDOG_STOP.set()
         decky.logger.info("SFF Deck backend stopped")
 
     async def _uninstall(self):
@@ -3117,6 +3514,241 @@ class Plugin:
             decky.logger.exception("disable_cloudredirect failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
 
+    # ---------------- D加密授权（SLS 票据缓存） ----------------
+    async def get_ticket_overview(self) -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR,
+                    "rows": [], "backups": [], "records": []}
+        try:
+            return _json_safe(await asyncio.to_thread(_ticket_overview_build))
+        except Exception as exc:
+            decky.logger.exception("get_ticket_overview failed")
+            return {"ok": False, "code": "internal", "message": str(exc),
+                    "rows": [], "backups": [], "records": []}
+
+    async def scan_ticket_files(self) -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR, "dirs": [], "files": []}
+        try:
+            dirs = _ticket_scan_dirs()
+            result = await asyncio.to_thread(
+                ticket_store.scan_ticket_files, dirs, 50)
+            return _json_safe({
+                "ok": True,
+                "dirs": result.get("dirs") or [],
+                "files": result.get("files") or [],
+            })
+        except Exception as exc:
+            decky.logger.exception("scan_ticket_files failed")
+            return {"ok": False, "code": "internal", "message": str(exc),
+                    "dirs": [], "files": []}
+
+    async def preview_ticket(self, text: str = "", path: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            result = await asyncio.to_thread(
+                _ticket_preview, str(text or ""), str(path or ""))
+            return _json_safe(result)
+        except ticket_auth.TicketFormatError as exc:
+            return {"ok": False, "code": getattr(exc, "kind", "invalid_ticket"),
+                    "message": str(exc)}
+        except ticket_auth.TicketCryptoError as exc:
+            return {"ok": False, "code": "crypto_unavailable",
+                    "message": str(exc)}
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("preview_ticket failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def apply_ticket(self, text: str = "", path: str = "",
+                           identity: str = "ticket", name: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            def _apply():
+                ticket = ticket_auth.parse_ticket_input(
+                    str(text or ""), str(path or ""))
+                steam_root = detect_steam_root()
+                game_name = (str(name or "").strip()
+                             or _ticket_game_name(str(ticket.app_id), steam_root))
+                identity_info = _ticket_current_identity(steam_root)
+                result = ticket_store.apply_ticket(
+                    ticket, detect_sls_dir(), _ticket_base_dir(),
+                    identity=str(identity or "ticket"),
+                    current_steam_id=identity_info.get("steamId64") or None,
+                    game_name=game_name)
+                result["gameName"] = game_name
+                result["ticket"] = ticket_auth.ticket_summary(ticket)
+                return result
+
+            res = await asyncio.to_thread(_apply)
+            out = {"ok": True}
+            out.update(res)
+            out["message"] = _TICKET_NOTICE
+            return _json_safe(out)
+        except ticket_auth.TicketCryptoError as exc:
+            return {"ok": False, "code": "crypto_unavailable",
+                    "message": str(exc)}
+        except ticket_auth.TicketFormatError as exc:
+            return {"ok": False, "code": getattr(exc, "kind", "invalid_ticket"),
+                    "message": str(exc)}
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("apply_ticket failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def clear_ticket(self, app_id: str, name: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            def _clear():
+                normalized = str(app_id or "").strip()
+                if not normalized.isdigit():
+                    raise ticket_store.TicketStoreError(
+                        "AppID 必须是正整数", "invalid_app_id")
+                game_name = (str(name or "").strip()
+                             or _ticket_game_name(normalized))
+                result = ticket_store.clear_ticket(
+                    detect_sls_dir(), _ticket_base_dir(), normalized,
+                    game_name=game_name)
+                result["gameName"] = game_name
+                return result
+
+            res = await asyncio.to_thread(_clear)
+            out = {"ok": True}
+            out.update(res)
+            out["message"] = ("已清除该游戏的缓存票据，并抑制自动恢复；"
+                              "若已启动游戏，请先退出。")
+            return _json_safe(out)
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("clear_ticket failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def export_ticket(self, app_id: str, format: str = "txt",
+                            path: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            def _export():
+                normalized = str(app_id or "").strip()
+                if not normalized.isdigit():
+                    raise ticket_store.TicketStoreError(
+                        "AppID 必须是正整数", "invalid_app_id")
+                fmt = str(format or "txt").strip().lower()
+                if fmt not in ("txt", "cw"):
+                    raise ticket_store.TicketStoreError(
+                        "导出格式只支持 txt 或 cw", "bad_export_format")
+                ticket = ticket_store.build_export_ticket(
+                    detect_sls_dir(), normalized)
+                data = ticket_store.export_ticket_bytes(ticket, fmt)
+                explicit = str(path or "").strip()
+                if explicit:
+                    target = os.path.abspath(os.path.expanduser(explicit))
+                    if os.path.isdir(target):
+                        filename = ("tickets.txt" if fmt == "txt"
+                                    else "{}.cw".format(ticket.app_id))
+                        target = os.path.join(target, filename)
+                else:
+                    target = _ticket_export_default_path(
+                        str(ticket.app_id), fmt)
+                written = ticket_store.write_export_file(target, data)
+                warning = ""
+                if fmt == "cw":
+                    warning = ("CW 声明有效期为 30 分钟，请尽快分享/使用；"
+                               "过期后仍可尝试导入，是否生效以实际启动为准。")
+                return {
+                    "appId": str(ticket.app_id),
+                    "steamId": str(ticket.steam_id),
+                    "format": fmt,
+                    "path": written,
+                    "bytes": len(data),
+                    "warning": warning,
+                }
+
+            res = await asyncio.to_thread(_export)
+            out = {"ok": True}
+            out.update(res)
+            out["message"] = "已导出到：" + str(res.get("path") or "")
+            return _json_safe(out)
+        except ticket_auth.TicketCryptoError as exc:
+            return {"ok": False, "code": "crypto_unavailable",
+                    "message": str(exc)}
+        except ticket_auth.TicketFormatError as exc:
+            return {"ok": False, "code": "invalid_ticket", "message": str(exc)}
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("export_ticket failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def list_ticket_backups(self, app_id: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR, "items": []}
+        try:
+            items = await asyncio.to_thread(
+                ticket_store.list_backups, _ticket_base_dir(),
+                str(app_id or "").strip() or None)
+            return _json_safe({"ok": True, "items": items})
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc),
+                    "items": []}
+        except Exception as exc:
+            decky.logger.exception("list_ticket_backups failed")
+            return {"ok": False, "code": "internal", "message": str(exc),
+                    "items": []}
+
+    async def restore_ticket_backup(self, backup_id: str,
+                                    name: str = "") -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            def _restore():
+                result = ticket_store.restore_backup(
+                    _ticket_base_dir(), detect_sls_dir(),
+                    str(backup_id or ""), game_name=str(name or ""))
+                result["gameName"] = _ticket_game_name(result["appId"])
+                return result
+
+            res = await asyncio.to_thread(_restore)
+            out = {"ok": True}
+            out.update(res)
+            out["message"] = ("已从备份恢复 SLS 缓存票据：退出并重新启动游戏"
+                              "即可生效（若仍未生效，再重启 Steam）。")
+            return _json_safe(out)
+        except ticket_store.TicketStoreError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("restore_ticket_backup failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def set_ticket_auto(self, enabled: bool = True) -> dict:
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            value = await asyncio.to_thread(
+                ticket_store.set_auto_restore, _ticket_base_dir(), bool(enabled))
+            if value:
+                _start_ticket_watchdog()
+            else:
+                _TICKET_WATCHDOG_STOP.set()
+            return {"ok": True, "autoRestore": bool(value)}
+        except Exception as exc:
+            decky.logger.exception("set_ticket_auto failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
 
     async def cancel_job(self, job_id: str) -> dict:
         """取消任务：与 Steam 的 Cancel 一致 —— 同时删掉已下载的缓存。

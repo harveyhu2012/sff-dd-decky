@@ -22,7 +22,8 @@ import os
 import sys
 import threading
 
-__all__ = ["available", "library_path", "decrypt"]
+__all__ = ["available", "library_path", "decrypt", "encrypt_cbc",
+           "decrypt_cbc"]
 
 _LOCK = threading.Lock()
 _LOAD_TRIED = False
@@ -113,6 +114,18 @@ def _load():
             lib.EVP_DecryptFinal_ex.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+            lib.EVP_EncryptInit_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_EncryptUpdate.restype = ctypes.c_int
+            lib.EVP_EncryptUpdate.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+            lib.EVP_EncryptFinal_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int)]
         except AttributeError:
             _LIB_NAME = ""
             return None
@@ -184,3 +197,61 @@ def decrypt(ciphertext, key):
     if plain and 0 < plain[-1] <= 16:
         plain = plain[:-plain[-1]]
     return plain
+
+
+def _evp_crypt_cbc(lib, encrypt, key, iv, data):
+    """AES-256-CBC + PKCS#7（EVP 默认填充）加解密，返回密文/明文。"""
+    if len(key) != 32:
+        raise ValueError("key 必须是 32 字节")
+    if len(iv) != 16:
+        raise ValueError("iv 必须是 16 字节")
+    if encrypt and iv is None:
+        raise ValueError("加密需要 iv")
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise ValueError("EVP_CIPHER_CTX_new 失败")
+    try:
+        cipher = lib.EVP_aes_256_cbc()
+        init = lib.EVP_EncryptInit_ex if encrypt else lib.EVP_DecryptInit_ex
+        if init(ctx, cipher, None, key, iv) != 1:
+            raise ValueError("EVP_CBC Init_ex 失败")
+        out_cap = max(len(data), 1) + 32
+        out_buf = ctypes.create_string_buffer(out_cap)
+        outlen = ctypes.c_int(0)
+        if data:
+            in_buf = ctypes.create_string_buffer(data, len(data))
+            update = lib.EVP_EncryptUpdate if encrypt else lib.EVP_DecryptUpdate
+            if update(ctx, ctypes.cast(out_buf, ctypes.c_void_p),
+                      ctypes.byref(outlen),
+                      ctypes.cast(in_buf, ctypes.c_void_p),
+                      len(data)) != 1:
+                raise ValueError("EVP_CBC Update 失败")
+        fin_buf = ctypes.create_string_buffer(32)
+        finlen = ctypes.c_int(0)
+        final = lib.EVP_EncryptFinal_ex if encrypt else lib.EVP_DecryptFinal_ex
+        if final(ctx, ctypes.cast(fin_buf, ctypes.c_void_p),
+                 ctypes.byref(finlen)) != 1:
+            raise ValueError("AES 加解密失败（填充或密钥不正确）")
+        return (out_buf.raw[:outlen.value]
+                + fin_buf.raw[:finlen.value])
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+
+def encrypt_cbc(key, iv, plaintext):
+    """AES-256-CBC + PKCS#7 加密（CW 授权文件用）。"""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError("libcrypto 不可用")
+    return _evp_crypt_cbc(lib, True, key, iv, bytes(plaintext))
+
+
+def decrypt_cbc(key, iv, ciphertext):
+    """AES-256-CBC + PKCS#7 解密（CW 授权文件用）。"""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError("libcrypto 不可用")
+    data = bytes(ciphertext)
+    if not data or len(data) % 16:
+        raise ValueError("密文长度必须是 16 的倍数")
+    return _evp_crypt_cbc(lib, False, key, iv, data)

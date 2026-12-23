@@ -3,7 +3,7 @@ import { Navigation } from "@decky/ui";
 // SFF: 路由改名 /sff-deck，页面集合精简为四页。
 export const ROUTE = "/sff-deck";
 export const NAV_EVENT = "sff-deck:navigate";
-export type PageTab = "downloader" | "queue" | "library" | "cloud" | "settings";
+export type PageTab = "downloader" | "queue" | "library" | "cloud" | "denuvo" | "settings";
 
 let pendingTab: PageTab = "downloader";
 let pendingAppId = "";

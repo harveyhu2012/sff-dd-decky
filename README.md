@@ -31,6 +31,21 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
   - 新 App 首次接管采用按需上传：启动并退出一次游戏后，Steam AutoCloud 扫描本地存档并上传生成远端 state。
   - 当前仅接管云存档，不启用时长/成就同步；注入顺序必须把 `cloud_redirect.so` 放在 `LD_PRELOAD` 最前面
     （glibc 反序初始化构造函数，需晚于 DroidDeck 的 `libddnatv-hook`/`libddsession`）。
+- **D 加密授权（Denuvo Authorization，2026-12-23）**：`sff_dd/ticket_auth.py` + `ticket_store.py`
+  - **自动授权（主线）**：真正拥有游戏的账号在 SLSsteam 启动并进入游戏一次 → SLS 自带
+    `ticket.cpp` 自动落盘 `<slsDir>/cache/ticket_<appid>.yaml` 与 `encryptedTicket_<appid>.yaml`
+    （AppTicket 原始字节 / 序列化 `EncryptedAppTicket` protobuf，`version: 2`）；切回未购买账号后
+    SLS 启动时自动注入/改写加密票据（SLS 自身行为，不依赖插件后台）。
+    「自动模式」默认关闭：关闭时后台 watchdog 不启动/不扫描，手动导入导出/恢复仍可用；
+    打开后每 60 秒自动快照完整票据，并在缓存缺失或不完整时以最新快照补回
+    （手动「清除授权」会抑制自动恢复，直到再次捕获或手动恢复）。
+  - **手动导入/导出（兜底/迁移）**：支持 FlSteamLua 的 TXT 与 CW 3.0（AES-256-CBC + `CWSQ` 头 +
+    JSON，声明有效期 30 分钟仅作警告，不阻止应用）；扫描 `/sdcard/Download`（深度 2）里的
+    `.cw` 与票据特征 `.txt`，也支持手输路径或粘贴 TXT；预览显示 AppID/所有者 SteamID/票据长度/
+    当前缓存状态/大写身份选择（票据所有者、保留现有缓存身份、当前登录账号）。
+  - 写缓存前自动备份（`<runtime>/tickets/backups/`），原子写 + 回读校验，失败整组回滚；
+    自动快照存 `snapshots/<appid>.json`，使用记录 `records.json`（最多 100 条）；票据字节不写日志。
+  - CW 加解密复用 `_aes_native.py` 的 libcrypto EVP 通道（新增 CBC 加解密）；不可用时 TXT/缓存路径不受影响。
 - **队列**：任务进度、取消、失败重试；Steam 重启后重新发起即续传（sff_dd 自带断点续传）。
 - **已装**：AdditionalApps 登记列表、文件状态、卸载（保留文件）与彻底清理（dry_run 预检后执行）。
 - **设置**：环境自检（引擎 / Steam 根目录 / SLS 配置 / CDN 节点 / 工作目录）。

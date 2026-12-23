@@ -136,5 +136,37 @@ class SteamCloudEnabledMapTest(unittest.TestCase):
             self.assertEqual(main._steam_cloud_enabled_map(td), {})
 
 
+class CurrentAccountTest(unittest.TestCase):
+    """当前登录账号识别 helper（D 加密授权票据身份使用）。"""
+
+    def test_loginusers_most_recent(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config").mkdir(parents=True)
+            (root / "userdata" / "1741611280" / "config").mkdir(parents=True)
+            (root / "userdata" / "999" / "config").mkdir(parents=True)
+            (root / "config" / "loginusers.vdf").write_text(
+                '"users"\n{\n'
+                '\t"76561199701877008"\n\t{\n\t\t"MostRecent"\t\t"1"\n\t}\n'
+                '\t"76561197960266727"\n\t{\n\t\t"MostRecent"\t\t"0"\n\t}\n'
+                '}\n', encoding="utf-8")
+            self.assertEqual(main._current_steam_account(td), "1741611280")
+
+    def test_fallback_newest_localconfig(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for acc, ts in (("111", 1000), ("222", 2000)):
+                cfg = root / "userdata" / acc / "config"
+                cfg.mkdir(parents=True)
+                p = cfg / "localconfig.vdf"
+                p.write_text('"x"\n{\n}\n', encoding="utf-8")
+                os.utime(p, (ts, ts))
+            self.assertEqual(main._current_steam_account(td), "222")
+
+    def test_no_userdata_returns_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(main._current_steam_account(td), "")
+
+
 if __name__ == "__main__":
     unittest.main()
