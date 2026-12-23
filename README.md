@@ -20,27 +20,17 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
     只装 manifest 的 zip；
   - 预览会显示 key / gid 摘要、DLC 分组、本地 manifest 命中数（`N/M`）、「将固定 gid」与冲突提示；
   - 解析 / 导入期间有状态提示（正在解析 zip / 正在保存 lua / 正在建立下载任务 / 正在跳转队列）。
-- **存档同步（v0.1.18 起，方案 A）**：把 `userdata/<账号>/<AppID>/remote` 与 WebDAV
-  （坚果云 / AList / OpenList / Nextcloud / 自建）双向搬运。实现是 `sff_dd/cloud_sync.py`（纯标准库），
-  **不动 Steam 进程**：上传按 sha256 跳过未变文件；**拉取是两阶段提交**（先下到 `.sff_staging`
-  并按清单 sha256 校验，全过才一次性替换，失败/取消本地原样不动；另有一份拉取前整份备份）；
-  远端布局 `<目录>/<账号>/<AppID>/<文件>`，外加 `_sff_manifest.json`（记 sha256/size/mtime）。
-  - **v0.1.21 自动同步**：后端 watchdog 每 10 秒检测「游戏运行/退出」，游戏退出 → 比较后
-    自动上传（只有本地更新才传）；**空闲时每 15 分钟**扫远端清单（有游戏在跑就跳过本轮），
-    远端 `uploaded_at` 比上次拉取新才去比对本地，判定 `remote_newer/remote_only` 才自动拉取；
-    常规轮询不哈希本地文件（省 IO / 省电）。可在页面上开关。
-  - **v0.1.24 两处实机修复（Animal Well 实测发现）**：
-    1. **Steam Auto-Cloud 支持**：`userdata/<acct>/<appid>/remote/` 为空的游戏（Auto-Cloud，
-       `remotecache.vdf` 里 `root != 0`）现在按 `remotecache.vdf` 的 rel 到 Proton 前缀里定位
-       真实存档（如 Animal Well 的 `root=12` → `compatdata/<appid>/pfx/drive_c/users/steamuser/AppData/LocalLow/Billy Basso/Animal Well/AnimalWell.sav`）；
-       上传/拉取/备份/恢复都走同一套 `resolve_local_files()`。
-    2. **游戏退出检测加 console_log 兜底**：Decky 后端 `/proc` 里看不到 Steam 的 `reaper`
-       （DroidDeck 只有 `gamescopereaper`），改为同时读 Steam 的 `logs/console_log.txt`
-       里 `Game process added/updated/removed : AppID N` 事件。
-  - **Steam 真拥有自动禁用**：以 SLSsteam `ManifestIds` 版本锁 + `localconfig.vdf` 云开关判定；
-    真拥有的游戏由 Steam 官方云接管，方案 A 默认禁用（可逐行「强制启用」）。
-  - **正在运行的 appid 禁止拉取**（`/proc` 里 reaper 的 `AppId=` / `SteamAppId`），上传放行。
-  - 与「方案 B」（CloudRedirect 注入 Steam）互斥 —— 检测到 B 已启用时后端直接拒绝任务。
+- **云存档同步（方案 B：CloudRedirect 注入）**：把 CloudRedirect（arm64 移植版）注入 Steam，
+  让 Steam 自身的云存档请求走 WebDAV（坚果云 / AList / OpenList / Nextcloud / 自建等；支持 Basic/Bearer
+  预授权和 Digest/NTLM/Negotiate 协商认证）。
+  - 插件负责管理 WebDAV 配置、CloudRedirect 配置/凭据、`namespace_apps.txt` 接管名单、
+    `droiddeck-env` 的 `LD_PRELOAD` 注入和 SLSsteam `DisableCloud: no`；启用/停用都需要**完全退出并重启 Steam 会话**。
+  - 接管名单只包含「已安装且非 Steam 真拥有」的游戏（按 SLSsteam `ManifestIds` 版本锁 + `localconfig.vdf` 云开关判定）；
+    接管后的存档状态以 Steam 客户端云图标为准。
+  - 远端布局为 `<WebDAV 根>/CloudRedirect/<key_prefix>/<账号>/<AppID>/`（`state.cloudredirect`、`cn.cloudredirect`、`blobs/`）。
+  - 新 App 首次接管采用按需上传：启动并退出一次游戏后，Steam AutoCloud 扫描本地存档并上传生成远端 state。
+  - 当前仅接管云存档，不启用时长/成就同步；注入顺序必须把 `cloud_redirect.so` 放在 `LD_PRELOAD` 最前面
+    （glibc 反序初始化构造函数，需晚于 DroidDeck 的 `libddnatv-hook`/`libddsession`）。
 - **队列**：任务进度、取消、失败重试；Steam 重启后重新发起即续传（sff_dd 自带断点续传）。
 - **已装**：AdditionalApps 登记列表、文件状态、卸载（保留文件）与彻底清理（dry_run 预检后执行）。
 - **设置**：环境自检（引擎 / Steam 根目录 / SLS 配置 / CDN 节点 / 工作目录）。
@@ -67,9 +57,8 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
 - **AppInfo 缓存**：`sff_dd.appinfo.fetch_info` 进程内 TTL 600 秒；lua 预览 → 导入 → 安装（含 DLC）
   只查一次 steamcmd（设备实测首次约 1.3s，缓存后 0.0000s）。
 - 媒体类 DLC（OST / Artbook，Steam 内无法播放）不跳过下载；父游戏卸载不连带清 DLC。
-- **存档同步不强制退出 Steam**（v0.1.20 改）：DroidDeck 的 Decky 界面只能从 Steam 的 QAM 进入，
-  「退出 Steam 再同步」做不到 —— 检测到 `steam` / `steamwebhelper` 时只在队列日志里提示风险；
-  上传只读磁盘，拉取前整份备份本地（被 Steam 后续写入覆盖可从「本地备份」恢复）。
+- **云存档注入**：`cloud_redirect.so` 通过 `LD_PRELOAD` 注入主 Steam 进程，其他子进程会自动清理该注入；
+  启用/停用和 WebDAV 配置修改后需要完全退出并重启 Steam 会话才生效。
 
 ## 开发
 

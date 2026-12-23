@@ -336,8 +336,7 @@ export const importLua = callable<
   [appId: string, text: string, path: string], LuaImportResponse
 >("import_lua");
 
-// ---------------- 方案 A：存档手动云同步（WebDAV） ----------------
-// 与 Steam 自己的云无关：只把 userdata/<账号>/<appid>/remote 与 WebDAV 双向搬运。
+// ---------------- 云存档：方案 B（CloudRedirect 注入） ----------------
 export interface CloudSyncConfig {
   url: string;
   username: string;
@@ -345,61 +344,6 @@ export interface CloudSyncConfig {
   key_prefix: string;
   allow_insecure_http: boolean;
   allow_insecure_tls: boolean;
-}
-
-export interface CloudSaveFile {
-  rel: string;
-  size: number;
-  sha256?: string;
-  mtime: number;
-}
-
-export interface CloudSaveSide {
-  account: string;
-  appid: string;
-  files: CloudSaveFile[];
-  file_count: number;
-  total_size: number;
-  latest_mtime: number;
-}
-
-export type CloudSyncState =
-  | "empty" | "in_sync" | "local_only" | "remote_only"
-  | "local_newer" | "remote_newer" | "conflict";
-
-export interface CloudCompareResult {
-  state: CloudSyncState;
-  local_only: string[];
-  remote_only: string[];
-  same: string[];
-  changed_local: string[];
-  changed_remote: string[];
-  conflict: string[];
-}
-
-export interface CloudSyncRow {
-  account: string;
-  appid: string;
-  local: CloudSaveSide | null;
-  remote: CloudSaveSide | null;
-  state: string;
-  compare: CloudCompareResult;
-  /** Steam 真拥有（官方云接管）→ 方案 A 自动禁用 */
-  ownedBySteam?: boolean;
-  /** 用户对该 appid 手动「强制启用」过 */
-  forced?: boolean;
-  /** 该游戏此刻正在运行（拉取会被禁用） */
-  running?: boolean;
-}
-
-export interface CloudBackupItem {
-  account: string;
-  appid: string;
-  name: string;
-  path: string;
-  file_count: number;
-  total_size: number;
-  mtime: number;
 }
 
 export interface CloudRedirectStatus {
@@ -426,23 +370,15 @@ export interface CloudSyncResponse {
   message?: string;
   configured?: boolean;
   config?: CloudSyncConfig;
-  steamRoot?: string;
-  steamRunning?: boolean;
   cloudredirect?: CloudRedirectStatus;
-  /** 0.1.31：当前登录的 Steam 账号（页面只列 / 只同步这个账号的存档） */
-  currentAccount?: string;
-  rows?: CloudSyncRow[];
-  localAccounts?: string[];
-  remoteAccounts?: string[];
-  remoteError?: string;
-  backups?: CloudBackupItem[];
-  backupDir?: string;
-  /** 自动同步开关（游戏退出自动上传 + 定时自动拉取） */
-  autoSync?: boolean;
-  runningAppids?: string[];
-  /** {"账号/AppID": {upload, download}} 上次同步时间（POSIX 秒） */
-  lastSync?: Record<string, { upload?: number; download?: number }>;
-  forceAppids?: string[];
+}
+
+export interface CloudRedirectActionResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  cloudredirect?: CloudRedirectStatus;
+  detail?: Record<string, any>;
 }
 
 export const getCloudSync = callable<[], CloudSyncResponse>("get_cloud_sync");
@@ -453,38 +389,11 @@ export const setCloudSyncConfig = callable<
 >("set_cloud_sync_config");
 export const testCloudSync = callable<
   [],
-  { ok: boolean; code?: string; message?: string; url?: string;
-    prefix?: string; prefix_created?: boolean; entries?: number }
+  { ok: boolean; code?: string; message?: string; status?: number }
 >("test_cloud_sync");
-export const startCloudSync = callable<
-  [account: string, appId: string, op: string, name: string, prune: boolean],
-  { ok: boolean; jobId?: string; code?: string; message?: string }
->("start_cloud_sync");
-export const restoreCloudBackup = callable<
-  [account: string, appId: string, backupName: string],
-  { ok: boolean; code?: string; message?: string;
-    restored?: string; target?: string; safetyBackup?: string; warning?: string }
->("restore_cloud_backup");
-export const setCloudSyncAuto = callable<
-  [enabled: boolean],
-  { ok: boolean; code?: string; message?: string; autoSync?: boolean }
->("set_cloud_sync_auto");
-export const disableCloudRedirect = callable<
-  [], CloudRedirectActionResponse
->("disable_cloudredirect");
-export const setCloudSyncForce = callable<
-  [appId: string, force: boolean],
-  { ok: boolean; code?: string; message?: string; forceAppids?: string[] }
->("set_cloud_sync_force");
-
-export interface CloudRedirectActionResponse {
-  ok: boolean;
-  code?: string;
-  message?: string;
-  cloudredirect?: CloudRedirectStatus;
-  detail?: Record<string, any>;
-}
-
 export const enableCloudRedirect = callable<
   [], CloudRedirectActionResponse
 >("enable_cloudredirect");
+export const disableCloudRedirect = callable<
+  [], CloudRedirectActionResponse
+>("disable_cloudredirect");

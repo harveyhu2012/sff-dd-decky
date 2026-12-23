@@ -349,8 +349,6 @@ class UnpackRpcTest(_Base):
                                   return_value=([], [])), \
                 mock.patch.object(main, "load_settings", return_value={}), \
                 mock.patch.object(main, "resolve_workers", return_value=1), \
-                mock.patch.object(main, "_cloud_pull_after_install",
-                                  return_value=False), \
                 mock.patch.object(main, "install_work_dir",
                                   side_effect=lambda a: str(work / str(a))), \
                 mock.patch.object(main, "steamstub", steamstub), \

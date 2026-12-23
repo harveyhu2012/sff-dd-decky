@@ -38,8 +38,7 @@ import job_manager
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
 _ENGINE_EXPECTED = ("register", "lua_parse", "lua_sources", "manifest_sources",
-                    "verify", "cloud_sync",
-                    "steamstub")  # 新版引擎必须含的模块（升级完整性检查）
+                    "verify", "steamstub")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
@@ -48,7 +47,6 @@ lua_parse = lua_sources = manifest_sources = None
 sff_library = sff_manifest = manifest_ids = pipeline = None
 storesearch = uninstaller = None
 sff_verify = None
-cloud_sync = None                   # 方案 A：存档手动云同步（sff_dd/cloud_sync.py）
 steamstub = None                    # 0.1.42：SteamStub 壳检测 / 脱壳（sff_dd/steamstub.py）
 
 
@@ -64,7 +62,6 @@ def _ensure_engine():
     global sff_library, sff_manifest, manifest_ids, pipeline
     global storesearch, uninstaller
     global sff_verify
-    global cloud_sync
     global steamstub
     if _engine_loaded:
         return True
@@ -86,7 +83,7 @@ def _ensure_engine():
         if _ENGINE_DIR not in sys.path:
             sys.path.insert(0, _PLUGIN_DIR)
         try:
-            from sff_dd import (appinfo, cdn, chunk_dl, cloud_sync, deep_clean,
+            from sff_dd import (appinfo, cdn, chunk_dl, deep_clean,
                                 depotkeys, installer, library as sff_library,
                                 lua_parse, lua_sources, manifest as sff_manifest,
                                 manifest_ids, manifest_sources, pipeline,
@@ -100,12 +97,6 @@ def _ensure_engine():
             except Exception:
                 pass
             _apply_saved_cdn_host()
-            # 0.1.48：addpath 磁盘缓存文件（扫描存档只读它，不联网）
-            try:
-                cloud_sync.set_override_cache_file(os.path.join(
-                    decky.DECKY_PLUGIN_RUNTIME_DIR, "ufs_rootoverrides.json"))
-            except Exception:
-                pass
             return True
         except Exception as _exc:
             import traceback as _tb
@@ -113,7 +104,7 @@ def _ensure_engine():
             appinfo = cdn = chunk_dl = deep_clean = depotkeys = installer = register = None
             lua_parse = lua_sources = manifest_sources = None
             sff_library = sff_manifest = manifest_ids = pipeline = None
-            storesearch = uninstaller = sff_verify = cloud_sync = None
+            storesearch = uninstaller = sff_verify = None
             steamstub = None
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
             try:
@@ -1331,7 +1322,7 @@ def _run_verify_job(job, appid):
     job.finish_ok("\n".join(lines))
 
 
-# ---------------- 方案 A：存档手动云同步（sff_dd.cloud_sync） ----------------
+# ---------------- 方案 B：WebDAV 配置（CloudRedirect 使用） ----------------
 
 def _cloud_conf():
     """settings.json 里的 ``cloud`` 子对象（WebDAV 配置；缺失返回 {}）。"""
@@ -1340,75 +1331,49 @@ def _cloud_conf():
     return dict(conf) if isinstance(conf, dict) else {}
 
 
-def _cloud_backup_dir():
-    """拉取存档前的本地备份根目录：<work>/cloud_backups/<账号>/<appid>/<时间>。"""
-    return os.path.join(_work_dir(), "cloud_backups")
+def _webdav_test_connection(conf):
+    """用标准库探测 WebDAV（OPTIONS），不依赖已移除的方案 A 客户端。"""
+    import base64
+    import ssl
+    import urllib.error
+    import urllib.request
 
-
-def _cloud_client():
-    """按设置构造 WebDAV 客户端；未配置 url 时抛 cloud_sync.WebDavError。"""
-    conf = _cloud_conf()
-    url = str(conf.get("url") or "").strip()
+    url = str((conf or {}).get("url") or "").strip()
     if not url:
-        raise cloud_sync.WebDavError("还没有配置 WebDAV 地址（请到「存档同步」页填写）")
-    return cloud_sync.make_client(conf)
-
-
-# ---- 自动同步状态文件（runtime/cloud_sync_state.json）：running / last / last_pull_scan ----
-
-_CLOUD_LOCK = threading.Lock()
-_CLOUD_TICK_SECONDS = 15          # 0.1.48：watchdog 轮询周期（10→15 秒；退出检测最晚迟 15 秒）
-_CLOUD_PULL_SCAN_SECONDS = 900    # 自动拉取扫描周期（15 分钟；坚果云有月度请求限额）
-# 0.1.49：总览结果缓存 60 秒 —— 反复打开「存档同步」页/切 tab 回来不重复打 WebDAV
-# （坚果云并发/高频会 503 限流，页面顶部就出红框）。有 remote_error 时不缓存；
-# 上传/拉取（_cloud_note_last）与恢复备份后清空。
-_CLOUD_OVERVIEW_CACHE = {}
-_CLOUD_OVERVIEW_TTL = 60.0
-_CLOUD_WATCHDOG_STOP = threading.Event()
-_CLOUD_WATCHDOG_THREAD = None
-
-
-def _cloud_state_path():
-    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cloud_sync_state.json")
-
-
-def _load_cloud_state():
+        raise ValueError("还没有配置 WebDAV 地址")
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("WebDAV 地址必须 http:// 或 https:// 开头")
+    if url.lower().startswith("http://") and not bool(conf.get("allow_insecure_http", True)):
+        raise ValueError("已关闭「允许 HTTP」：请改用 HTTPS")
+    user = str(conf.get("username") or "")
+    pwd = str(conf.get("password") or "")
+    headers = {"User-Agent": "CloudRedirect/1.0"}
+    if user or pwd:
+        token = base64.b64encode("{}:{}".format(user, pwd).encode("utf-8")).decode("ascii")
+        headers["Authorization"] = "Basic " + token
+    req = urllib.request.Request(url, method="OPTIONS", headers=headers)
+    if url.lower().startswith("https://"):
+        ctx = (ssl._create_unverified_context()
+               if bool(conf.get("allow_insecure_tls", True))
+               else ssl.create_default_context())
+    else:
+        ctx = None
     try:
-        with open(_cloud_state_path(), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
+            return resp.status, "WebDAV 连接正常（HTTP {}）".format(resp.status)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return exc.code, "WebDAV 认证失败（HTTP {}），请检查账号/应用密码".format(exc.code)
+        return exc.code, "WebDAV 返回 HTTP {}（请确认地址为 WebDAV 服务）".format(exc.code)
+    except Exception as exc:
+        raise RuntimeError("WebDAV 连接失败：{}".format(exc))
 
-
-def _save_cloud_state(state):
-    try:
-        os.makedirs(os.path.dirname(_cloud_state_path()), exist_ok=True)
-        tmp = _cloud_state_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, _cloud_state_path())
-    except Exception:
-        pass
-
-
-def _cloud_auto_enabled(conf=None):
-    """自动同步开关（settings.cloud.auto_sync，缺省 True）。"""
-    conf = conf if isinstance(conf, dict) else _cloud_conf()
-    return bool(conf.get("auto_sync", True))
-
-
-def _cloud_force_appids(conf=None):
-    """用户对「Steam 真拥有」游戏手动强制启用的 appid 集合。"""
-    conf = conf if isinstance(conf, dict) else _cloud_conf()
-    return set(str(x) for x in (conf.get("force_appids") or []) if str(x).isdigit())
 
 
 # ---------------- 方案 B：CloudRedirect 注入（DroidDeck arm64 移植版） ----------------
-# 与方案 A（WebDAV 手动搬运）互斥：启用 B 后写 CloudRedirect 配置 + droiddeck-env
-# LD_PRELOAD + SLSsteam DisableCloud=no，A 的 cloudredirect_status 检测到 B 后自动拒绝
-# 同步任务并跳过自动同步。B 使用自己的远端目录布局（URL 下 CloudRedirect/），
-# WebDAV 账号复用 settings.json 的 cloud 配置。启用/停用都需要重启 Steam 会话生效。
+# WebDAV 配置复用 settings.json 的 cloud 字段；启用时写 CloudRedirect 配置/凭据/名单，
+# 注入 droiddeck-env 的 LD_PRELOAD，并把 SLSsteam DisableCloud 设为 no。
+# 启用/停用都需要完全退出并重启 Steam 会话后生效。
 
 _DD_PACKAGES = ("com.antutu.benchmark.full", "com.ludashi.benchmark",
                 "com.tencent.ig", "com.droiddeck.launcher")
@@ -1676,9 +1641,6 @@ def _cr_namespace_appids():
         if sff_library is not None:
             installed = [str(g.get("appid")) for g in
                          (sff_library.list_installed(steam_root, sls_dir) or [])]
-        elif cloud_sync is not None:
-            installed = sorted(str(a) for a in
-                               cloud_sync.installed_appids(steam_root))
     except Exception:
         installed = []
     installed = [a for a in installed if a.isdigit()]
@@ -1867,12 +1829,43 @@ def _cr_sync_webdav_if_enabled():
         return None
 
 
+def _cloudredirect_status(home=None, env=None):
+    """CloudRedirect（方案 B）是否已配置注入；插件状态展示/测试用。"""
+    reasons = []
+    env = dict(env if env is not None else os.environ)
+    home_dir = home or env.get("HOME") or os.path.expanduser("~")
+    xdg = env.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+    config_path = os.path.join(xdg, "CloudRedirect", "config.json")
+    provider = ""
+    if os.path.isfile(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                provider = str(data.get("provider") or "").strip()
+        except Exception:
+            provider = ""
+        if provider and provider.lower() != "local":
+            reasons.append("CloudRedirect 已配置 provider={}".format(provider))
+        elif provider.lower() == "local":
+            reasons.append("CloudRedirect 当前为 provider=local（仅本地/未启用远端）")
+    if "cloud_redirect" in env.get("LD_PRELOAD", ""):
+        reasons.append("LD_PRELOAD 包含 cloud_redirect.so")
+    enabled = any(("provider=" in r and "local" not in r) or "LD_PRELOAD" in r
+                  for r in reasons)
+    return {
+        "enabled": bool(enabled),
+        "reasons": reasons,
+        "config_path": config_path,
+        "provider": provider,
+    }
+
+
 def _cr_status_extra():
-    """cloudredirect_status() + 插件侧诊断字段（B 页面展示用）。"""
+    """CloudRedirect 状态 + 插件侧诊断字段（云存档页面展示用）。"""
     base = {}
     try:
-        if cloud_sync is not None:
-            base = dict(cloud_sync.cloudredirect_status() or {})
+        base = dict(_cloudredirect_status() or {})
     except Exception:
         base = {}
     config_dir = _cr_config_dir()
@@ -1923,89 +1916,6 @@ def _cr_status_extra():
     base["enabled"] = bool(
         env_injected or (provider and provider.lower() not in ("local", "none")))
     return base
-
-
-# 0.1.48：console_log 的 (size, mtime) 没变 → 复用上次结果；
-# 每 ~75 秒才全量读一次（含 /proc 扫描）。
-_CLOUD_RUNNING_STATE = {}
-
-
-def _cloud_running_games(steam_root):
-    """正在运行的游戏 appid：/proc（reaper/SteamAppId）+ console_log 事件兜底。
-
-    0.1.23 实测：Decky 后端的 /proc 里看不到 Steam 的 reaper 进程（只有
-    gamescopereaper），所以「游戏退出」事件要靠 Steam 自己的
-    ``logs/console_log.txt`` 里的 ``Game process removed`` 兜底。
-
-    0.1.48：每跳只 ``stat`` 一次 console_log.txt；size/mtime 没变就直接复用
-    上次结果（不读 128KB、不扫 /proc）——不玩游戏时几乎零开销。
-    """
-    if cloud_sync is None or not steam_root:
-        return set()
-    root = str(steam_root)
-    log_path = os.path.join(root, "logs", "console_log.txt")
-    try:
-        st = os.stat(log_path)
-        sig = (int(st.st_size), int(st.st_mtime))
-    except OSError:
-        sig = (-1, -1)
-    now = time.time()
-    cache = _CLOUD_RUNNING_STATE
-    if cache.get("root") == root and cache.get("sig") == sig:
-        if now - float(cache.get("full_ts") or 0) < 75.0:
-            return set(cache.get("result") or ())
-    try:
-        result = cloud_sync.running_game_appids(console_log=log_path)
-    except Exception:
-        return set()
-    _CLOUD_RUNNING_STATE.update({
-        "root": root, "sig": sig,
-        "result": set(result), "full_ts": now,
-    })
-    return result
-
-
-# 0.1.48：addpath 预热的节流表（同一 appid 5 分钟内只试一次）
-_CLOUD_WARM_TS = {}
-
-
-def _cloud_warm_overrides(appids):
-    """对几个 appid 强制刷新 AppInfo addpath（失败/已查过的由 cloud_sync 内部处理）。
-
-    0.1.48：只在「磁盘缓存里还没有记录」的 Auto-Cloud 已安装游戏上触发，
-    成功（含空结果）落盘后，扫描路径就完全不用联网了。
-    """
-    if cloud_sync is None:
-        return
-    now = time.time()
-    for appid in appids or []:
-        appid = str(appid)
-        if now - float(_CLOUD_WARM_TS.get(appid) or 0) < 300.0:
-            continue
-        _CLOUD_WARM_TS[appid] = now
-        try:
-            cloud_sync.refresh_ufs_root_addpaths(appid)
-        except Exception:
-            pass
-
-
-def _cloud_note_last(account, appid, op):
-    """记录某存档上次上传/拉取时间（last["账号/appid"][op]）。"""
-    with _CLOUD_LOCK:
-        state = _load_cloud_state()
-        last = state.get("last")
-        if not isinstance(last, dict):
-            last = {}
-        key = "{}/{}".format(account, appid)
-        info = last.get(key)
-        if not isinstance(info, dict):
-            info = {}
-        info[op] = time.time()
-        last[key] = info
-        state["last"] = last
-        _save_cloud_state(state)
-    # 0.1.49：存档状态变了 → 总览缓存作废
-    _CLOUD_OVERVIEW_CACHE.clear()
 
 
 def _vdf_child(node, name):
@@ -2100,17 +2010,6 @@ def _steam_cloud_enabled_map(steam_root):
     return out
 
 
-def _steam_cloud_enabled(steam_root, appid):
-    """单个 appid 的云开关（0.1.29 起走一次性解析 + 缓存）。
-
-    读不到 / 没这个游戏 / 没 cloud 相关键 → 返回 False。
-    """
-    try:
-        return bool(_steam_cloud_enabled_map(steam_root).get(str(appid)))
-    except Exception:
-        return False
-
-
 def _acf_depots_for(steam_root, appids):
     """批量读 ACF 的 InstalledDepots → ``{appid: {depot: gid}}``（60 秒整表缓存）。
 
@@ -2143,64 +2042,26 @@ def _acf_depots_for(steam_root, appids):
     return out
 
 
-def _cloud_current_account(steam_root):
-    """当前登录的 Steam 账号（``userdata`` 下的账号目录名）；判断不出返回空串。
+def _steam_owned_state(pinned_depots, app_depots, cloud_enabled=False):
+    """判断游戏是否 Steam 真拥有/应跳过 CloudRedirect 接管。
 
-    0.1.31：存档同步页只列 / 只同步当前账号。
-    顺序：``config/loginusers.vdf`` 里 ``MostRecent=1`` 的 SteamID64
-    （减去 76561197960265728 得到账号 ID）→ ``userdata`` 里
-    ``config/localconfig.vdf`` 最近修改的账号。
+    1. ACF depot 命中 SLSsteam ManifestIds（插件装的“假装拥有”）→ False；
+    2. localconfig.vdf 云开关为 1 → True；
+    3. 其余（无 depots/无云开关）→ True，默认不接管。
     """
-    root = str(steam_root or "")
-    if not root or not os.path.isdir(os.path.join(root, "userdata")):
-        return ""
-    try:
-        from sff_dd import vdf as _vdf
-    except Exception:
-        _vdf = None
-    if _vdf is not None:
-        path = os.path.join(root, "config", "loginusers.vdf")
-        try:
-            data = _vdf.load(path) if os.path.isfile(path) else None
-        except Exception:
-            data = None
-        users = _vdf_child(data, "users")
-        if isinstance(users, dict):
-            for sid, node in users.items():
-                if not isinstance(node, dict):
-                    continue
-                if str(node.get("MostRecent") or "").strip() != "1":
-                    continue
-                try:
-                    sid_int = int(str(sid))
-                except (TypeError, ValueError):
-                    continue
-                if sid_int <= 76561197960265728:
-                    continue
-                acc = str(sid_int - 76561197960265728)
-                if os.path.isdir(os.path.join(root, "userdata", acc)):
-                    return acc
-    # 兜底：userdata 里 localconfig.vdf 最近改动的账号
-    best, best_mtime = "", 0.0
-    try:
-        names = sorted(os.listdir(os.path.join(root, "userdata")))
-    except OSError:
-        return ""
-    for name in names:
-        if not name.isdigit():
-            continue
-        cfg = os.path.join(root, "userdata", name, "config", "localconfig.vdf")
-        try:
-            mtime = os.path.getmtime(cfg)
-        except OSError:
-            continue
-        if mtime > best_mtime:
-            best, best_mtime = name, mtime
-    return best
+    depot_ids = set(str(d) for d in (app_depots or {}).keys())
+    pinned = set(str(d) for d in (pinned_depots or ()))
+    if depot_ids & pinned:
+        return False
+    if not depot_ids:
+        return bool(cloud_enabled)
+    if cloud_enabled:
+        return True
+    return True
 
 
 def _cloud_owned_map(steam_root, sls_dir, appids):
-    """``{appid: bool}``；True = 视作 Steam 真拥有（官方云接管 → 方案 A 自动禁用）。
+    """``{appid: bool}``；True = 视作 Steam 真拥有（官方云接管 → 方案 B 不接管）。
 
     主判据：该游戏 ACF 的 depot 命中 SLSsteam ``ManifestIds`` 版本锁
             （sff_dd 装的「假装拥有」都会写）；不命中 → 视为真拥有。
@@ -2223,463 +2084,13 @@ def _cloud_owned_map(steam_root, sls_dir, appids):
         depots = depots_map.get(appid) or {}
         cloud_on = bool(cloud_map.get(appid))
         if pinned:
-            out[appid] = bool(cloud_sync.steam_owned_state(
+            out[appid] = bool(_steam_owned_state(
                 pinned, depots, cloud_enabled=cloud_on))
         else:
             # 读不到 ManifestIds（SLS 配置缺失/路径不对）→ 退回只看云开关，
             # 否则「没锁」会把整张表误判成 Steam 真拥有而全部禁用
             out[appid] = bool(cloud_on)
     return out
-
-
-def _cloud_progress_sink(job):
-    """把 cloud_sync 的进度事件接到 Job 上（字节进度 + 阶段文本）。"""
-    def sink(event):
-        if not isinstance(event, dict):
-            return
-        if event.get("type") != "cloud_sync_progress":
-            return
-        if job.cancelled:
-            raise KeyboardInterrupt("cancelled")
-        job.set_progress(int(event.get("bytes") or 0),
-                         int(event.get("bytes_total") or 0))
-        action = "上传" if event.get("phase") == "upload" else "拉取"
-        cur = event.get("current") or ""
-        job.set_phase("{}存档 {}/{} 个文件{}".format(
-            action, event.get("done", 0), event.get("total", 0),
-            ("：" + cur) if cur else ""), log=False)
-    return sink
-
-
-def _run_cloud_sync_job(job, account, appid, op, prune=False, auto=False):
-    """云存档任务体：upload / download（只搬文件，全程不动 Steam 进程）。"""
-    if cloud_sync is None:
-        raise RuntimeError("云同步模块 cloud_sync 未加载（请重装插件）")
-    # 0.1.48：下载落盘需要 addpath 定位；先刷新一次（后台任务，联网可接受）
-    try:
-        cloud_sync.refresh_ufs_root_addpaths(str(appid))
-    except Exception:
-        pass
-    steam_root = detect_steam_root()
-    if not steam_root:
-        raise RuntimeError("找不到 Steam 根目录")
-    # 0.1.20：DroidDeck 上只能从 Steam 的 QAM 进本页面，「退出 Steam 再同步」做不到。
-    # 改成提示而不是拦截：上传只读磁盘；拉取前已整份备份，被覆盖还能从「本地备份」恢复。
-    if cloud_sync.steam_running():
-        job.log("[提示] Steam 正在运行：上传读取当前磁盘文件没问题；拉取写入的文件"
-                "若被该游戏或 Steam 后续写入覆盖，可在「本地备份」里恢复。")
-    cr = cloud_sync.cloudredirect_status()
-    if cr.get("enabled"):
-        raise RuntimeError(
-            "检测到 CloudRedirect（方案 B）已启用：{}；"
-            "方案 A 与方案 B 不能同时使用".format("；".join(cr.get("reasons") or [])))
-    # 0.1.21：该游戏正在运行 → 禁止拉取（会被它退出时的写入覆盖）；上传放行。
-    if op != "upload":
-        running = _cloud_running_games(steam_root)
-        if str(appid) in running:
-            raise RuntimeError(
-                "该游戏正在运行：禁止拉取（否则退出时会被游戏自己写回覆盖）。"
-                "请先退出游戏再拉取。")
-    client = _cloud_client()
-    label = ("自动·" if auto else "") + ("上传" if op == "upload" else "拉取")
-    job.set_phase("== {}存档：账号 {} / 游戏 {} ==".format(label, account, appid))
-    sink = _cloud_progress_sink(job)
-    if op == "upload":
-        res = cloud_sync.upload_save(
-            client, steam_root, account, appid, cancel=job.cancel_event,
-            progress=sink, prune_remote=bool(prune))
-        line = "{}存档完成：新传 {} 个、跳过 {} 个、清理 {} 个（{:.1f} KB）".format(
-            label, res.get("uploaded", 0), res.get("skipped", 0),
-            res.get("removed", 0), (res.get("bytes") or 0) / 1024.0)
-    else:
-        res = cloud_sync.download_save(
-            client, steam_root, account, appid, backup_root=_cloud_backup_dir(),
-            cancel=job.cancel_event, progress=sink, prune_local=bool(prune))
-        line = "{}存档完成：下载 {} 个、跳过 {} 个、清理 {} 个（{:.1f} KB）".format(
-            label, res.get("downloaded", 0), res.get("skipped", 0),
-            res.get("removed", 0), (res.get("bytes") or 0) / 1024.0)
-        if res.get("backup"):
-            line += "；旧存档已备份到 " + str(res.get("backup"))
-    try:
-        _cloud_note_last(account, appid, op)
-    except Exception:
-        pass
-    # 队列卡片显示的是 error || phase，摘要要写进 phase
-    job.set_phase(line, log=False)
-    job.finish_ok(line)
-
-
-# ---- 自动同步 watchdog：游戏退出 → 自动上传；每 5 分钟 → 自动拉取 ----
-
-def _cloud_submit(account, appid, op, auto=True):
-    """把云同步任务入队（自动触发用）；返回是否成功入队。"""
-    try:
-        job, error = job_manager.job_manager.submit(
-            "cloud_" + op, appid, "",
-            target=lambda j: _run_cloud_sync_job(j, account, appid, op, False, auto))
-    except Exception as exc:
-        decky.logger.info("[云同步] 入队失败 %s/%s: %s", account, appid, exc)
-        return False
-    if error and error != "duplicate":
-        decky.logger.info("[云同步] 入队被拒 %s/%s: %s", account, appid, error)
-        return False
-    return True
-
-
-def _cloud_auto_upload_after_exit(steam_root, client, account, appid):
-    """游戏刚退出：只在「本地比远端新」时才自动上传（远端更新则不动，避免覆盖另一台）。
-
-    0.1.46：存档同步只对本机已安装的游戏生效（卸载后不再自动上传）。
-    """
-    try:
-        installed = cloud_sync.installed_appids(steam_root) or set()
-    except Exception:
-        installed = set()
-    if installed and str(appid) not in installed:
-        return False
-    try:
-        saves = cloud_sync.scan_local_saves(
-            steam_root, accounts=[account], appids=[appid]) or {}
-    except Exception:
-        saves = {}
-    local = (saves.get(str(account), {}) or {}).get(str(appid))
-    if not local:
-        # 0.1.48：可能是 Auto-Cloud 的 addpath 缓存还没就绪 → 现场 refresh 再扫一次
-        try:
-            cloud_sync.refresh_ufs_root_addpaths(str(appid))
-        except Exception:
-            pass
-        try:
-            saves = cloud_sync.scan_local_saves(
-                steam_root, accounts=[account], appids=[appid]) or {}
-        except Exception:
-            saves = {}
-        local = (saves.get(str(account), {}) or {}).get(str(appid))
-    if not local:
-        return False
-    _uploaded_at, manifest = cloud_sync.read_remote_manifest(client, account, appid)
-    mfiles = (manifest or {}).get("files") or {}
-    remote_files = [
-        {"rel": rel, "size": int(meta.get("size") or 0),
-         "mtime": float(meta.get("mtime") or 0.0)}
-        for rel, meta in mfiles.items()
-    ]
-    cmp_result = cloud_sync.compare_save(
-        local.get("files") or [], remote_files, manifest)
-    if cmp_result["state"] not in ("local_newer", "local_only", "empty"):
-        decky.logger.info("[云同步] %s 退出后状态=%s，不上传",
-                          appid, cmp_result["state"])
-        return False
-    return _cloud_submit(account, appid, "upload", auto=True)
-
-
-def _cloud_auto_pull_scan(steam_root, sls_dir, client, state, running):
-    """定时扫描（轻量）：**只处理本机已安装的游戏**（0.1.46 起）。
-
-    0.1.30：候选 =（本地有存档 ∪ 本机已安装）∩ 远端有存档；
-    0.1.46（用户确认）：**存档同步只对本机已安装的游戏生效** —— 候选改为
-      「本机已安装 ∩ 远端有存档」；没装/已卸载的游戏即使 userdata 里还留着
-      存档也不再自动拉取（也不再出现在存档同步页列表里）。
-    本机已安装的游戏**每轮都比较**：本地没有存档目录（换机后首次）的由后面的
-    remote_only 判定拉回来；已同步过的（uploaded_at ≤ last.download）直接跳过；
-    远端 appid 列表（1 次 PROPFIND / 账号）只用来过滤，省掉对远端没存档的 appid 的 GET。
-
-    常规轮询**不哈希本地存档**（省 IO / 省电）：只有「远端确实更新了」的
-    appid 才会 `scan_local_saves` 算 sha256。
-    """
-    accounts = cloud_sync.account_ids(steam_root) or []
-    if not accounts:
-        return
-    try:
-        installed = cloud_sync.installed_appids(steam_root) or set()
-    except Exception:
-        installed = set()
-    if not installed:
-        return
-    candidates = {}
-    for account in accounts:
-        try:
-            remote_items = set(cloud_sync.list_remote_appids(client, account) or [])
-        except Exception as exc:
-            decky.logger.info("[云同步] 列远端 appid 失败 %s: %s", account, exc)
-            continue
-        if not remote_items:
-            continue                    # 远端这个账号没有存档 → 没得拉
-        picked = set(appid for appid in installed if appid in remote_items)
-        if picked:
-            candidates[account] = picked
-    if not candidates:
-        return
-    appids = sorted({a for items in candidates.values() for a in items})
-    owned_map = _cloud_owned_map(steam_root, sls_dir, appids)
-    forced = _cloud_force_appids()
-    # 0.1.48：addpath 缓存缺失的 Auto-Cloud 游戏先补一次，否则扫描 0 个文件
-    # 会被误判成 remote_only（拉取落到错误的目录）。
-    try:
-        missing = set(cloud_sync.missing_override_appids(steam_root) or [])
-    except Exception:
-        missing = set()
-    for appid in appids:
-        if appid in missing and appid not in running:
-            try:
-                cloud_sync.refresh_ufs_root_addpaths(appid)
-            except Exception:
-                pass
-    last = state.get("last") if isinstance(state.get("last"), dict) else {}
-    for account, items in candidates.items():
-        for appid in sorted(items):
-            if appid in running:
-                continue
-            if owned_map.get(appid, True) and appid not in forced:
-                continue            # Steam 真拥有 → 不碰
-            try:
-                uploaded_at, manifest = cloud_sync.read_remote_manifest(
-                    client, account, appid)
-            except Exception as exc:
-                decky.logger.info("[云同步] 读远端清单失败 %s/%s: %s",
-                                  account, appid, exc)
-                continue
-            if not manifest or uploaded_at <= 0:
-                continue
-            info = last.get("{}/{}".format(account, appid)) or {}
-            if float(info.get("download") or 0) >= uploaded_at:
-                continue
-            # 远端确实有更新 → 这才扫描本地（算 sha256）并比较
-            saves = cloud_sync.scan_local_saves(
-                steam_root, accounts=[account], appids=[appid]) or {}
-            local = (saves.get(str(account), {}) or {}).get(str(appid)) or {}
-            mfiles = manifest.get("files") or {}
-            remote_files = [
-                {"rel": rel, "size": int(meta.get("size") or 0),
-                 "mtime": float(meta.get("mtime") or 0.0)}
-                for rel, meta in mfiles.items()
-            ]
-            cmp_result = cloud_sync.compare_save(
-                local.get("files") or [], remote_files, manifest)
-            if cmp_result["state"] not in ("remote_newer", "remote_only"):
-                continue
-            if _cloud_submit(account, appid, "download", auto=True):
-                decky.logger.info("[云同步] 自动拉取已入队：%s/%s", account, appid)
-
-
-def _cloud_pull_after_install(appid):
-    """0.1.40：安装完成后立刻尝试拉一次该游戏的云存档。
-
-    背景：自动拉取扫描最久 900 秒一轮（且以前有游戏在跑时整轮跳过）；新装的
-    游戏如果在这之前被打开玩，退出时新存档会被判 local_newer 自动上传 →
-    覆盖远端旧档。装完立刻拉一次，把这个窗口缩到 0。返回是否入队了拉取任务。
-
-    0.1.48：开头先把 AppInfo(addpath) 刷新进缓存（安装刚拉过 AppInfo，通常
-    命中内存缓存 → 很快），保证随后 scan_local_saves 能扫到 Auto-Cloud 存档。
-    """
-    if cloud_sync is None:
-        return False
-    try:
-        cloud_sync.refresh_ufs_root_addpaths(str(appid))
-    except Exception:
-        pass
-    conf = _cloud_conf()
-    if not _cloud_auto_enabled(conf):
-        return False
-    if not (str(conf.get("url") or "").strip()
-            and str(conf.get("username") or "").strip()):
-        return False
-    try:
-        if cloud_sync.cloudredirect_status().get("enabled"):
-            return False
-    except Exception:
-        pass
-    steam_root = detect_steam_root()
-    if not steam_root:
-        return False
-    account = _cloud_current_account(steam_root)
-    if not account:
-        return False
-    appid = str(appid)
-    try:
-        owned_map = _cloud_owned_map(steam_root, detect_sls_dir(), [appid])
-    except Exception:
-        owned_map = {}
-    if owned_map.get(appid, True) and appid not in _cloud_force_appids(conf):
-        return False                    # Steam 真拥有 → 官方云接管，不碰
-    try:
-        client = _cloud_client()
-    except Exception:
-        return False
-    try:
-        uploaded_at, manifest = cloud_sync.read_remote_manifest(
-            client, account, appid)
-    except Exception as exc:
-        decky.logger.info("[云同步] 安装后读远端清单失败 %s: %s", appid, exc)
-        return False
-    if not manifest or uploaded_at <= 0:
-        return False                    # 远端没有存档 → 没得拉
-    try:
-        saves = cloud_sync.scan_local_saves(
-            steam_root, accounts=[account], appids=[appid]) or {}
-    except Exception:
-        saves = {}
-    local = (saves.get(str(account), {}) or {}).get(appid) or {}
-    mfiles = manifest.get("files") or {}
-    remote_files = [
-        {"rel": rel, "size": int(meta.get("size") or 0),
-         "mtime": float(meta.get("mtime") or 0.0)}
-        for rel, meta in mfiles.items()
-    ]
-    try:
-        cmp_result = cloud_sync.compare_save(
-            local.get("files") or [], remote_files, manifest)
-    except Exception:
-        return False
-    if cmp_result.get("state") not in ("remote_newer", "remote_only"):
-        return False
-    if _cloud_submit(account, appid, "download", auto=True):
-        decky.logger.info("[云同步] 安装后自动拉取已入队：%s/%s", account, appid)
-        return True
-    return False
-
-
-def _cloud_watchdog_tick():
-    """watchdog 一跳：检测游戏退出（自动上传）+ 周期性自动拉取扫描。"""
-    if not _ensure_engine() or cloud_sync is None:
-        return
-    conf = _cloud_conf()
-    if not _cloud_auto_enabled(conf):
-        return
-    if not (str(conf.get("url") or "").strip()
-            and str(conf.get("username") or "").strip()):
-        return
-    try:
-        if cloud_sync.cloudredirect_status().get("enabled"):
-            return
-    except Exception:
-        pass
-    steam_root = detect_steam_root()
-    if not steam_root:
-        return
-    running = _cloud_running_games(steam_root)
-    with _CLOUD_LOCK:
-        state = _load_cloud_state()
-    prev = set(state.get("running") or [])
-    updated = False
-    if set(running) != prev:
-        state["running"] = sorted(running)
-        updated = True
-    exited = sorted(prev - set(running))
-    now = time.time()
-    pending = state.get("pending_upload")
-    if not isinstance(pending, dict):
-        pending = {}
-    # 0.1.48：pending 重试 —— 退出那一拍如果本地存档还没扫到（addpath 没就绪 /
-    # AppInfo 超时），以前直接静默跳过、再也不上传；现在记进 state 的
-    # pending_upload，之后每 15 秒一跳继续试（最多 5 次 / 10 分钟）。
-    for _appid in list(pending):
-        item = pending.get(_appid)
-        if (not isinstance(item, dict)
-                or now - float(item.get("ts") or 0) > 600.0
-                or int(item.get("tries") or 0) >= 5):
-            pending.pop(_appid, None)
-    for appid in exited:
-        if not isinstance(pending.get(appid), dict):
-            pending[appid] = {"ts": now, "tries": 0}
-    todo = sorted(set(exited) | set(pending))
-    touched = bool(exited)
-    if todo:
-        try:
-            client = _cloud_client()
-        except Exception:
-            client = None
-        if client is not None:
-            owned_map = _cloud_owned_map(steam_root, detect_sls_dir(), todo)
-            forced = _cloud_force_appids()
-            accounts = cloud_sync.account_ids(steam_root) or []
-            for appid in todo:
-                item = pending.get(appid) or {"ts": now, "tries": 0}
-                if owned_map.get(appid, True) and appid not in forced:
-                    pending.pop(appid, None)        # Steam 真拥有 → 不碰
-                    touched = True
-                    continue
-                uploaded = False
-                for account in accounts:
-                    try:
-                        if _cloud_auto_upload_after_exit(
-                                steam_root, client, account, appid):
-                            uploaded = True
-                            decky.logger.info(
-                                "[云同步] 退出后自动上传已入队：%s/%s",
-                                account, appid)
-                            break
-                    except Exception as exc:
-                        decky.logger.info("[云同步] 自动上传检查失败 %s: %s",
-                                          appid, exc)
-                if uploaded:
-                    pending.pop(appid, None)
-                    touched = True
-                    continue
-                try:
-                    has_files = bool(
-                        cloud_sync.scan_local_saves(steam_root, appids=[appid]))
-                except Exception:
-                    has_files = False
-                if has_files:
-                    pending.pop(appid, None)    # 本地有存档 → 状态不需要上传
-                    touched = True
-                    continue
-                tries = int(item.get("tries") or 0) + 1
-                if tries < 5:
-                    pending[appid] = {"ts": float(item.get("ts") or now),
-                                      "tries": tries}
-                    touched = True
-                else:
-                    pending.pop(appid, None)
-                    touched = True
-    if pending:
-        if state.get("pending_upload") != pending:
-            touched = True
-        state["pending_upload"] = pending
-    else:
-        if state.get("pending_upload"):
-            touched = True
-        state.pop("pending_upload", None)
-    if touched:
-        updated = True
-    now = time.time()
-    if now - float(state.get("last_pull_scan") or 0) >= _CLOUD_PULL_SCAN_SECONDS:
-        # 0.1.40：以前「有游戏在跑就整轮跳过」→ 玩游戏期间其它游戏永远轮不到
-        # 自动拉取；改为照常扫描，只跳过正在跑的那个 appid（见 _cloud_auto_pull_scan）
-        state["last_pull_scan"] = now
-        updated = True
-        try:
-            client = _cloud_client()
-        except Exception:
-            client = None
-        if client is not None:
-            try:
-                _cloud_auto_pull_scan(steam_root, detect_sls_dir(), client,
-                                      state, running)
-            except Exception as exc:
-                decky.logger.info("[云同步] 自动拉取扫描失败：%s", exc)
-    if updated:
-        with _CLOUD_LOCK:
-            _save_cloud_state(state)
-
-
-def _cloud_watchdog_loop():
-    while not _CLOUD_WATCHDOG_STOP.wait(_CLOUD_TICK_SECONDS):
-        try:
-            _cloud_watchdog_tick()
-        except Exception as exc:
-            decky.logger.info("[云同步] watchdog tick 异常：%s", exc)
-
-
-def _start_cloud_watchdog():
-    global _CLOUD_WATCHDOG_THREAD
-    if _CLOUD_WATCHDOG_THREAD is not None and _CLOUD_WATCHDOG_THREAD.is_alive():
-        return
-    _CLOUD_WATCHDOG_STOP.clear()
-    _CLOUD_WATCHDOG_THREAD = threading.Thread(
-        target=_cloud_watchdog_loop, name="sff-cloud-watchdog", daemon=True)
-    _CLOUD_WATCHDOG_THREAD.start()
 
 
 def _appinfo_lua_gap(appid):
@@ -2884,13 +2295,6 @@ def _run_install_job(job, appid):
                 _prune_empty_work_dir(install_work_dir(dlc_id))
             except Exception:
                 pass
-    # 0.1.40：装完立刻尝试拉一次云存档（自动同步开着 + 远端有存档 + 本地不落后）
-    # 避免「15 分钟自动扫描前开玩 → 退出时新存档覆盖远端旧档」
-    try:
-        if _cloud_pull_after_install(appid):
-            job.log("[云同步] 已入队：安装后自动拉取存档")
-    except Exception as exc:
-        decky.logger.info("[云同步] 安装后自动拉取失败 %s: %s", appid, exc)
     # 0.1.42：装完自动检测 SteamStub 壳（.bind 段）——和云存档拉取同一时机；
     # 有壳写入 job.extra["steamstub"]，前端看到后弹窗确认是否一键脱壳
     try:
@@ -3016,13 +2420,6 @@ def _keypool_worker():
 
 
 class Plugin:
-    async def _unload(self):
-        _CLOUD_WATCHDOG_STOP.set()
-        decky.logger.info("SFF Deck backend stopped")
-
-    async def _uninstall(self):
-        decky.logger.info("SFF Deck backend uninstalled")
-
     # ---------------- 环境与状态 ----------------
     async def get_environment(self) -> dict:
         """环境自检（快速路径）：引擎是否分发 + steam/sls 目录探测。
@@ -3201,15 +2598,8 @@ class Plugin:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
             decky.logger.info("SFF Deck backend started（引擎已加载）")
-        # 0.1.21：自动同步 watchdog（游戏退出 → 自动上传；每 5 分钟 → 自动拉取）
-        try:
-            _start_cloud_watchdog()
-            decky.logger.info("云同步 watchdog 已启动（周期 %s 秒）", _CLOUD_TICK_SECONDS)
-        except Exception:
-            decky.logger.exception("start cloud watchdog failed")
 
     async def _unload(self):
-        _CLOUD_WATCHDOG_STOP.set()
         decky.logger.info("SFF Deck backend stopped")
 
     async def _uninstall(self):
@@ -3604,103 +2994,23 @@ class Plugin:
         except Exception as exc:
             return {"ok": False, "message": str(exc)}
 
-    # ---------------- 方案 A：存档手动云同步（WebDAV） ----------------
+    # ---------------- 云存档：方案 B（CloudRedirect） ----------------
 
     async def get_cloud_sync(self) -> dict:
-        """存档同步页：WebDAV 配置 + 本地/远端总览 + 备份 + 风险提示。"""
+        """云存档页：WebDAV 配置 + CloudRedirect 状态。"""
         if not _ensure_engine():
             return {"ok": False, "code": "engine_missing",
                     "message": _ENGINE_ERROR}
         try:
-            steam_root = detect_steam_root()
-            if not steam_root:
-                return {"ok": False, "code": "no_steam_root",
-                        "message": "找不到 Steam 根目录"}
-            conf = _cloud_conf()
-            url = str(conf.get("url") or "").strip()
-            configured = bool(url)
-            remote_error = ""
-            client = None
-            # 只填了地址没填账号时先只列本地（否则一保存默认地址就会因 401 弹红框）
-            if configured and str(conf.get("username") or "").strip():
-                try:
-                    client = _cloud_client()
-                except Exception as exc:
-                    remote_error = str(exc)
-                    client = None
-
-            # 0.1.31：只列 / 只同步「当前登录账号」的存档
-            account = _cloud_current_account(steam_root)
-            only_accounts = [account] if account else None
-
-            # 0.1.48：addpath 落盘缓存 —— 磁盘也没记录的 Auto-Cloud 已安装游戏
-            # 在这里补一次 AppInfo 并落盘；之后打开页面全程只读缓存不联网。
-            try:
-                missing = await asyncio.to_thread(
-                    cloud_sync.missing_override_appids, steam_root)
-                if missing:
-                    await asyncio.to_thread(_cloud_warm_overrides, missing)
-            except Exception:
-                pass
-
-            def _build():
-                t0 = time.time()
-                cache_key = (steam_root, account or "", url,
-                             str(conf.get("username") or ""))
-                cached = _CLOUD_OVERVIEW_CACHE.get(cache_key)
-                if cached is not None and (t0 - cached[0]) < _CLOUD_OVERVIEW_TTL:
-                    decky.logger.info("[云同步] 总览命中缓存（%.0f 秒内不重复请求远端）",
-                                      _CLOUD_OVERVIEW_TTL)
-                    return cached[1], cached[2]
-                overview = cloud_sync.build_overview(
-                    steam_root, client, accounts=only_accounts)
-                t1 = time.time()
-                backups = cloud_sync.list_backups(
-                    _cloud_backup_dir(), account=account or None)
-                t2 = time.time()
-                # 0.1.29：耗时日志 —— 页面卡顿时能直接从 Decky 日志看瓶颈在哪一段
-                decky.logger.info(
-                    "[云同步] 总览耗时 %.2fs（%d 行）/ 备份耗时 %.2fs（%d 条）",
-                    t1 - t0, len(overview.get("rows") or []), t2 - t1, len(backups))
-                result = (overview, backups[:50])
-                # 0.1.49：没有远端错误才缓存（有 remote_error 不缓存 → 红框不会卡 60 秒）
-                if not overview.get("remote_error"):
-                    _CLOUD_OVERVIEW_CACHE[cache_key] = (t0, result[0], result[1])
-                    if len(_CLOUD_OVERVIEW_CACHE) > 8:
-                        for old in list(_CLOUD_OVERVIEW_CACHE)[:-8]:
-                            _CLOUD_OVERVIEW_CACHE.pop(old, None)
-                return result
-
-            overview, backups = await asyncio.to_thread(_build)
-            if overview.get("remote_error"):
-                remote_error = overview.get("remote_error")
-            rows = overview.get("rows") or []
-            # 0.1.21：Steam 真拥有 → 自动禁用（除非用户手动强制）；正在运行 → 标记（禁用拉取）
-            appids = sorted({str(r.get("appid")) for r in rows if r.get("appid")})
-            t_owned = time.time()
-            try:
-                owned_map = await asyncio.to_thread(
-                    _cloud_owned_map, steam_root, detect_sls_dir(), appids)
-                decky.logger.info("[云同步] 真拥有判定耗时 %.2fs（%d 个 appid）",
-                                  time.time() - t_owned, len(appids))
-            except Exception:
-                owned_map = {}
-            forced = _cloud_force_appids(conf)
-            running = _cloud_running_games(steam_root)
-            for row in rows:
-                appid = str(row.get("appid") or "")
-                owned = bool(owned_map.get(appid, True))
-                row["ownedBySteam"] = bool(owned and appid not in forced)
-                row["forced"] = bool(appid in forced)
-                row["running"] = bool(appid in running)
-            state = _load_cloud_state()
             try:
                 await asyncio.to_thread(_cr_refresh_namespace_if_enabled)
             except Exception:
                 decky.logger.exception("refresh cloudredirect namespace failed")
+            conf = _cloud_conf()
+            url = str(conf.get("url") or "").strip()
             return {
                 "ok": True,
-                "configured": configured,
+                "configured": bool(url),
                 "config": {
                     "url": url,
                     "username": str(conf.get("username") or ""),
@@ -3709,20 +3019,7 @@ class Plugin:
                     "allow_insecure_http": bool(conf.get("allow_insecure_http", True)),
                     "allow_insecure_tls": bool(conf.get("allow_insecure_tls", True)),
                 },
-                "steamRoot": steam_root,
-                "steamRunning": cloud_sync.steam_running(),
                 "cloudredirect": _cr_status_extra(),
-                "currentAccount": account,
-                "rows": rows,
-                "localAccounts": overview.get("local_accounts") or [],
-                "remoteAccounts": overview.get("remote_accounts") or [],
-                "remoteError": remote_error,
-                "backups": backups,
-                "backupDir": _cloud_backup_dir(),
-                "autoSync": _cloud_auto_enabled(conf),
-                "runningAppids": sorted(running),
-                "lastSync": state.get("last") if isinstance(state.get("last"), dict) else {},
-                "forceAppids": sorted(forced),
             }
         except Exception as exc:
             decky.logger.exception("get_cloud_sync failed")
@@ -3732,7 +3029,7 @@ class Plugin:
                                     password: str = "", key_prefix: str = "sff-deck",
                                     allow_insecure_http: bool = True,
                                     allow_insecure_tls: bool = True) -> dict:
-        """保存方案 A 的 WebDAV 配置到 settings.json 的 ``cloud`` 字段。"""
+        """保存方案 B 的 WebDAV 配置到 settings.json 的 ``cloud`` 字段。"""
         try:
             url = str(url or "").strip()
             if url and not url.lower().startswith(("http://", "https://")):
@@ -3766,6 +3063,19 @@ class Plugin:
             decky.logger.exception("set_cloud_sync_config failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
 
+    async def test_cloud_sync(self) -> dict:
+        """用已保存的 WebDAV 配置做 OPTIONS 连通性/认证检查。"""
+        try:
+            conf = _cloud_conf()
+            status, message = await asyncio.to_thread(_webdav_test_connection, conf)
+            return {"ok": 200 <= int(status) < 400, "status": int(status),
+                    "message": message}
+        except ValueError as exc:
+            return {"ok": False, "code": "not_configured", "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("test_cloud_sync failed")
+            return {"ok": False, "code": "webdav_error", "message": str(exc)}
+
     async def enable_cloudredirect(self) -> dict:
         """启用方案 B（CloudRedirect 注入）：写配置/凭据/名单 + LD_PRELOAD + SLS DisableCloud=no。"""
         if not _ensure_engine():
@@ -3773,13 +3083,12 @@ class Plugin:
                     "message": _ENGINE_ERROR}
         try:
             info = await asyncio.to_thread(_cr_enable)
-            _CLOUD_OVERVIEW_CACHE.clear()
             return _json_safe({
                 "ok": True,
                 "code": "ok",
                 "message": ("方案 B（CloudRedirect）已启用：WebDAV 配置与接管列表已写入，"
-                            "droiddeck-env 已注入 cloud_redirect.so，SLSsteam DisableCloud=no；"
-                            "方案 A 已自动停用。请完全退出并重启 Steam 会话后生效。"),
+                            "droiddeck-env 已注入 cloud_redirect.so，SLSsteam DisableCloud=no。"
+                            "请完全退出并重启 Steam 会话后生效。"),
                 "cloudredirect": _cr_status_extra(),
                 "detail": info,
             })
@@ -3796,13 +3105,11 @@ class Plugin:
                     "message": _ENGINE_ERROR}
         try:
             info = await asyncio.to_thread(_cr_disable)
-            _CLOUD_OVERVIEW_CACHE.clear()
             return _json_safe({
                 "ok": True,
                 "code": "ok",
                 "message": ("方案 B（CloudRedirect）已停用：droiddeck-env 注入已移除、"
-                            "SLSsteam 配置已恢复；请完全退出并重启 Steam 会话后生效，"
-                            "之后可重新使用方案 A。"),
+                            "SLSsteam 配置已恢复；请完全退出并重启 Steam 会话后生效。"),
                 "cloudredirect": _cr_status_extra(),
                 "detail": info,
             })
@@ -3810,152 +3117,6 @@ class Plugin:
             decky.logger.exception("disable_cloudredirect failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
 
-    async def set_cloud_sync_auto(self, enabled: bool = True) -> dict:
-        """「自动同步」开关：游戏退出自动上传 + 定时自动拉取。"""
-        try:
-            settings = load_settings()
-            old = settings.get("cloud")
-            conf = dict(old) if isinstance(old, dict) else {}
-            conf["auto_sync"] = bool(enabled)
-            settings["cloud"] = conf
-            if not save_settings(settings):
-                return {"ok": False, "code": "save_failed",
-                        "message": "设置写盘失败"}
-            return {"ok": True, "autoSync": bool(enabled)}
-        except Exception as exc:
-            decky.logger.exception("set_cloud_sync_auto failed")
-            return {"ok": False, "code": "internal", "message": str(exc)}
-
-    async def set_cloud_sync_force(self, app_id: str = "", force: bool = True) -> dict:
-        """对「Steam 真拥有」的游戏强制允许方案 A（写 settings.cloud.force_appids）。"""
-        try:
-            appid = str(app_id or "").strip()
-            if not appid.isdigit():
-                return {"ok": False, "code": "invalid_app_id",
-                        "message": "AppID 必须是数字"}
-            settings = load_settings()
-            old = settings.get("cloud")
-            conf = dict(old) if isinstance(old, dict) else {}
-            force_list = [str(x) for x in (conf.get("force_appids") or [])
-                          if str(x).isdigit()]
-            if force and appid not in force_list:
-                force_list.append(appid)
-            elif not force and appid in force_list:
-                force_list.remove(appid)
-            conf["force_appids"] = force_list
-            settings["cloud"] = conf
-            if not save_settings(settings):
-                return {"ok": False, "code": "save_failed",
-                        "message": "设置写盘失败"}
-            return {"ok": True, "appid": appid, "force": bool(force),
-                    "forceAppids": force_list}
-        except Exception as exc:
-            decky.logger.exception("set_cloud_sync_force failed")
-            return {"ok": False, "code": "internal", "message": str(exc)}
-
-    async def test_cloud_sync(self) -> dict:
-        """WebDAV 连通性自检（必要时创建 key_prefix 目录）。"""
-        if not _ensure_engine():
-            return {"ok": False, "code": "engine_missing",
-                    "message": _ENGINE_ERROR}
-        try:
-            client = _cloud_client()
-        except Exception as exc:
-            return {"ok": False, "code": "not_configured", "message": str(exc)}
-        try:
-            info = await asyncio.to_thread(client.test_connection)
-            result = {"ok": True}
-            result.update(info)
-            return result
-        except cloud_sync.WebDavError as exc:
-            return {"ok": False, "code": "dav_error", "message": exc.message}
-        except Exception as exc:
-            decky.logger.exception("test_cloud_sync failed")
-            return {"ok": False, "code": "internal", "message": str(exc)}
-
-    async def start_cloud_sync(self, account: str, app_id: str = "",
-                               op: str = "upload", name: str = "",
-                               prune: bool = False) -> dict:
-        """把某游戏的存档「上传 / 拉取」入队（队列页显示进度）。"""
-        if not _ensure_engine():
-            return {"ok": False, "code": "engine_missing",
-                    "message": _ENGINE_ERROR}
-        try:
-            op = str(op or "").strip().lower()
-            if op not in ("upload", "download"):
-                return {"ok": False, "code": "bad_op",
-                        "message": "未知操作：{}".format(op)}
-            account = str(account or "").strip()
-            appid = str(app_id or "").strip()
-            if not account.isdigit():
-                return {"ok": False, "code": "invalid_account",
-                        "message": "账号目录必须是数字（userdata/<账号>）"}
-            if not appid.isdigit():
-                return {"ok": False, "code": "invalid_app_id",
-                        "message": "AppID 必须是数字"}
-            # 0.1.46：存档同步只对本机已安装的游戏生效（没装/卸载的不再同步）
-            try:
-                installed = await asyncio.to_thread(
-                    cloud_sync.installed_appids, detect_steam_root())
-            except Exception:
-                installed = set()
-            if installed and appid not in installed:
-                return {"ok": False, "code": "not_installed",
-                        "message": "存档同步只对本机已安装的游戏生效：{} 未安装".format(appid)}
-            # 0.1.21：Steam 真拥有的游戏自动禁用（官方云接管）；用户「强制启用」后可放行
-            conf = _cloud_conf()
-            forced = _cloud_force_appids(conf)
-            if appid not in forced:
-                try:
-                    owned_map = await asyncio.to_thread(
-                        _cloud_owned_map, detect_steam_root(), detect_sls_dir(), [appid])
-                except Exception:
-                    owned_map = {}
-                if owned_map.get(appid, True):
-                    return {"ok": False, "code": "steam_owned",
-                            "message": "该游戏是 Steam 真拥有（官方云已接管），本插件已自动禁用；"
-                                       "如确需同步请先在列表里点「强制启用」"}
-            job, error = job_manager.job_manager.submit(
-                "cloud_" + op, appid, name or "",
-                target=lambda j: _run_cloud_sync_job(j, account, appid, op, prune))
-            if error:
-                message = ("该游戏已在队列中，未重复添加" if error == "duplicate"
-                           else "已有任务进行中" if error == "busy"
-                           else error)
-                return {"ok": False, "code": error, "message": message}
-            return {"ok": True, "jobId": job.id}
-        except Exception as exc:
-            decky.logger.exception("start_cloud_sync failed")
-            return {"ok": False, "code": "internal", "message": str(exc)}
-
-    async def restore_cloud_backup(self, account: str, app_id: str,
-                                   backup_name: str) -> dict:
-        """把某个本地备份快照覆盖回 userdata（覆盖前会给当前状态再备份）。"""
-        if not _ensure_engine():
-            return {"ok": False, "code": "engine_missing",
-                    "message": _ENGINE_ERROR}
-        try:
-            steam_root = detect_steam_root()
-            if not steam_root:
-                return {"ok": False, "code": "no_steam_root",
-                        "message": "找不到 Steam 根目录"}
-            steam_running = cloud_sync.steam_running()
-            res = await asyncio.to_thread(
-                cloud_sync.restore_backup, _cloud_backup_dir(), steam_root,
-                str(account), str(app_id), str(backup_name))
-            out = {"ok": True, "restored": res.get("restored"),
-                   "target": res.get("target"),
-                   "safetyBackup": res.get("safety_backup")}
-            if steam_running:
-                out["warning"] = ("Steam 正在运行：恢复的文件可能被后续写入覆盖，"
-                                  "建议重启 Steam 后再进该游戏")
-            _CLOUD_OVERVIEW_CACHE.clear()      # 0.1.49：恢复后总览缓存作废
-            return out
-        except cloud_sync.WebDavError as exc:
-            return {"ok": False, "code": "backup_error", "message": exc.message}
-        except Exception as exc:
-            decky.logger.exception("restore_cloud_backup failed")
-            return {"ok": False, "code": "internal", "message": str(exc)}
 
     async def cancel_job(self, job_id: str) -> dict:
         """取消任务：与 Steam 的 Cancel 一致 —— 同时删掉已下载的缓存。

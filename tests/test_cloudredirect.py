@@ -28,7 +28,6 @@ if "decky" not in sys.modules:
     sys.modules["decky"] = _stub
 
 import main  # noqa: E402
-from sff_dd import cloud_sync  # noqa: E402
 
 FAKE_HOST_SO = "/host/linuxfs/root/.local/share/CloudRedirect/cloud_redirect.so"
 
@@ -130,8 +129,8 @@ class CloudRedirectBackendTest(unittest.TestCase):
         # SLS config DisableCloud no
         self.assertIn("DisableCloud: no", self.sls_cfg.read_text(encoding="utf-8"))
         self.assertTrue((self.runtime / "cloudredirect_sls_config.bak").is_file())
-        # status sees B enabled (A mutual exclusion relies on this)
-        self.assertTrue(cloud_sync.cloudredirect_status().get("enabled"))
+        # status sees B enabled
+        self.assertTrue(main._cloudredirect_status().get("enabled"))
         st = main._cr_status_extra()
         self.assertTrue(st["enabled"])
         self.assertTrue(st["envInjected"])
@@ -152,7 +151,7 @@ class CloudRedirectBackendTest(unittest.TestCase):
         self.assertFalse((self._config_dir() / "config.json").exists())
         self.assertFalse((self._config_dir() / "webdav_credentials.json").exists())
         self.assertFalse((self._config_dir() / "namespace_apps.txt").exists())
-        self.assertFalse(cloud_sync.cloudredirect_status().get("enabled"))
+        self.assertFalse(main._cloudredirect_status().get("enabled"))
         st = main._cr_status_extra()
         self.assertFalse(st["enabled"])
         self.assertFalse(st["envInjected"])
