@@ -1,11 +1,12 @@
-import { Focusable, TextField } from "@decky/ui";
+import { ConfirmModal, Focusable, TextField, showModal } from "@decky/ui";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
   FaCloudDownloadAlt, FaCloudUploadAlt, FaHistory, FaSave, FaSyncAlt, FaWifi,
 } from "react-icons/fa";
 import {
-  getCloudSync, listAllGames, restoreCloudBackup, setCloudSyncAuto,
-  setCloudSyncConfig, startCloudSync, testCloudSync,
+  disableCloudRedirect, enableCloudRedirect, getCloudSync, listAllGames,
+  restoreCloudBackup, setCloudSyncAuto, setCloudSyncConfig, startCloudSync,
+  testCloudSync,
 } from "../../backend";
 import type { CloudBackupItem, CloudSyncResponse, CloudSyncRow } from "../../backend";
 import { formatBytes } from "../../lib/store";
@@ -152,6 +153,60 @@ export function CloudSyncPage() {
     }
   };
 
+  const doEnableB = async () => {
+    if (busy) return;
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const r = await enableCloudRedirect();
+      if (!r.ok) {
+        setErr("启用失败：" + (r.message ?? "未知错误"));
+        return;
+      }
+      setMsg(r.message ?? "方案 B 已启用，请重启 Steam 会话生效");
+      await load();
+    } catch (e) {
+      setErr("启用失败：" + String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runDisableB = async () => {
+    if (busy) return;
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const r = await disableCloudRedirect();
+      if (!r.ok) {
+        setErr("停用失败：" + (r.message ?? "未知错误"));
+        return;
+      }
+      setMsg(r.message ?? "方案 B 已停用，请重启 Steam 会话生效");
+      await load();
+    } catch (e) {
+      setErr("停用失败：" + String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doDisableB = () => {
+    if (busy) return;
+    showModal(
+      <ConfirmModal
+        strTitle="停用方案 B（CloudRedirect）？"
+        strDescription="将移除 droiddeck-env 的 cloud_redirect.so 注入、恢复 SLSsteam 配置并删除 CloudRedirect 配置。需要完全退出并重启 Steam 会话后生效，之后可重新使用方案 A。"
+        strOKButtonText="停用方案 B"
+        strCancelButtonText="取消"
+        onOK={() => { void runDisableB(); }}
+        onCancel={() => undefined}
+      />
+    );
+  };
+
   const doSync = async (row: CloudSyncRow, op: "upload" | "download") => {
     if (busy) return;
     setBusy(true);
@@ -186,6 +241,9 @@ export function CloudSyncPage() {
 
   const rows = data?.rows ?? [];
   const backups = data?.backups ?? [];
+  const cr = data?.cloudredirect;
+  const bEnabled = Boolean(cr?.enabled);
+  const bReady = Boolean(data?.config?.url || cr?.webdavReady);
   const gameTitle = (appid: string): string =>
     names[appid] ? `${names[appid]}（${appid}）` : `AppID ${appid}`;
 
@@ -193,22 +251,62 @@ export function CloudSyncPage() {
     <div style={{ padding: "4px 20px" }}>
       <UiStyles />
 
-      {data?.cloudredirect?.enabled ? (
+      {bEnabled ? (
+        <div style={banner("#1a9fff")}>
+          方案 B（CloudRedirect）已启用：云存档由 Steam 原生同步并写入 WebDAV（远端目录 CloudRedirect/）；
+          方案 A 的存档对比、手动上传/下载与自动同步已自动停用。云同步状态请以 Steam 客户端为准。
+        </div>
+      ) : data?.cloudredirect?.enabled ? (
         <div style={banner("#e05a5a")}>
-          检测到 CloudRedirect（方案 B）已启用：{(data.cloudredirect.reasons || []).join("；")}。
+          检测到外部 CloudRedirect 配置/注入：{(data.cloudredirect.reasons || []).join("；")}。
           方案 A 与方案 B 不能同时使用 —— 请先停用 CloudRedirect。
         </div>
       ) : null}
       {err ? <div style={banner("#e05a5a")}>{err}</div> : null}
-      {data?.remoteError ? <div style={banner("#e05a5a")}>远端：{data.remoteError}</div> : null}
+      {!bEnabled && data?.remoteError ? <div style={banner("#e05a5a")}>远端：{data.remoteError}</div> : null}
       {msg ? <div style={banner("#1a9fff")}>{msg}</div> : null}
+
+      <SectionTitle>方案 B：CloudRedirect 注入（实验）</SectionTitle>
+      <Column style={{ gap: 6 }}>
+        <Muted>
+          把 CloudRedirect（arm64 移植版）注入 Steam，让 Steam 自身的云存档走 WebDAV。
+          与方案 A 互斥：启用 B 后 A 的自动/手动同步都会被停用。改动需要完全退出并重启 Steam
+          会话才生效；当前移植版只接管云存档，不启用时长/成就同步（需先配置 WebDAV）。
+        </Muted>
+        <Row style={{ flexWrap: "wrap", gap: 6 }}>
+          <Tag color={bEnabled ? "#5cba47" : "#8b929a"}>{bEnabled ? "B 已启用" : "B 未启用"}</Tag>
+          {cr?.provider ? <Tag>provider {cr.provider}</Tag> : null}
+          <Tag color={cr?.envInjected ? "#5cba47" : "#f5a623"}>
+            droiddeck-env {cr?.envInjected ? "已注入" : "未注入"}
+          </Tag>
+          <Tag color={cr?.soInstalled ? "#5cba47" : "#8b929a"}>
+            {cr?.soInstalled ? "cloud_redirect.so 已安装" : "cloud_redirect.so 未安装"}
+          </Tag>
+          <Tag>接管游戏 {cr?.namespaceCount ?? 0}</Tag>
+          {cr?.slsDisableCloud ? <Tag color={cr.slsDisableCloud === "no" ? "#5cba47" : "#f5a623"}>SLS DisableCloud: {cr.slsDisableCloud}</Tag> : null}
+          {!bReady && !bEnabled ? <Tag color="#f5a623">请先保存 WebDAV 配置</Tag> : null}
+        </Row>
+        <Row style={{ flexWrap: "wrap", gap: 8 }}>
+          {bEnabled ? (
+            <ActionButton variant="danger" disabled={busy} onClick={() => doDisableB()}>
+              停用方案 B
+            </ActionButton>
+          ) : (
+            <ActionButton variant="primary" disabled={busy || !bReady} onClick={() => void doEnableB()}>
+              启用方案 B（CloudRedirect）
+            </ActionButton>
+          )}
+          {bEnabled || cr?.envInjected ? <Muted>启用/停用后请重启 Steam 会话生效。</Muted> : null}
+        </Row>
+        {cr?.configPath ? <Muted>配置：{cr.configPath}{cr.envPath ? " · env：" + cr.envPath : ""}</Muted> : null}
+      </Column>
 
       <SectionTitle>自动同步</SectionTitle>
       <Column style={{ gap: 6 }}>
         <Row style={{ gap: 8, flexWrap: "wrap" }}>
           <ActionButton
-            variant={(data?.autoSync ?? true) ? "primary" : undefined}
-            disabled={busy}
+            variant={(data?.autoSync ?? true) && !bEnabled ? "primary" : undefined}
+            disabled={busy || bEnabled}
             onClick={() => void doToggleAuto()}
           >
             <FaSyncAlt /> 自动同步：{(data?.autoSync ?? true) ? "开" : "关"}
@@ -272,8 +370,14 @@ export function CloudSyncPage() {
         </Row>
       </Column>
 
-      <SectionTitle>已安装游戏存档（{rows.length}）</SectionTitle>
-      {!data ? (
+      <SectionTitle>已安装游戏存档{!bEnabled ? `（${rows.length}）` : ""}</SectionTitle>
+      {bEnabled ? (
+        <Muted>
+          方案 B 已启用：方案 A 的存档对比已停用。A 与 B 使用不同的远端目录，
+          这里不再显示 A 的“远端较新 / 本地较新”等标签，也不探测 A 的远端存档。
+          Steam 游戏库中的云存档状态和同步进度以 Steam 客户端为准。
+        </Muted>
+      ) : !data ? (
         <EmptyState title={loading ? "正在读取…" : "尚未读取"} />
       ) : !data.configured ? (
         <EmptyState title="还没有配置 WebDAV" />
@@ -296,14 +400,14 @@ export function CloudSyncPage() {
                   {row.ownedBySteam ? <Tag color="#8b929a">Steam 官方云接管</Tag> : null}
                   {row.running ? <Tag color="#f5a623">运行中</Tag> : null}
                   <ActionButton
-                    disabled={busy || !row.local || !!row.ownedBySteam}
+                    disabled={busy || bEnabled || !row.local || !!row.ownedBySteam}
                     variant={row.local && (!row.remote || localOnly > 0) ? "primary" : undefined}
                     onClick={() => void doSync(row, "upload")}
                   >
                     <FaCloudUploadAlt /> 上传
                   </ActionButton>
                   <ActionButton
-                    disabled={busy || !row.remote || !!row.ownedBySteam || !!row.running}
+                    disabled={busy || bEnabled || !row.remote || !!row.ownedBySteam || !!row.running}
                     variant={row.remote && (!row.local || remoteOnly > 0) ? "primary" : undefined}
                     onClick={() => void doSync(row, "download")}
                   >

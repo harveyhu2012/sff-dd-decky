@@ -56,6 +56,11 @@ yalc.lock
 
 .vscode/settings.json
 
+# CloudRedirect Android arm64 build outputs / protobuf staging
+/cloudredirect/build/
+/cloudredirect/build-protobuf/
+/cloudredirect/third_party/
+
 # Ignore output folder
 
 backend/out

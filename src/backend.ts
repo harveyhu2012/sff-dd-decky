@@ -407,6 +407,17 @@ export interface CloudRedirectStatus {
   reasons: string[];
   config_path: string;
   provider: string;
+  pluginManaged?: boolean;
+  configPath?: string;
+  configDir?: string;
+  envPath?: string;
+  envInjected?: boolean;
+  soInstalled?: boolean;
+  soSize?: number;
+  namespaceCount?: number;
+  slsDisableCloud?: string;
+  webdavReady?: boolean;
+  hostPrefix?: string;
 }
 
 export interface CloudSyncResponse {
@@ -458,7 +469,22 @@ export const setCloudSyncAuto = callable<
   [enabled: boolean],
   { ok: boolean; code?: string; message?: string; autoSync?: boolean }
 >("set_cloud_sync_auto");
+export const disableCloudRedirect = callable<
+  [], CloudRedirectActionResponse
+>("disable_cloudredirect");
 export const setCloudSyncForce = callable<
   [appId: string, force: boolean],
   { ok: boolean; code?: string; message?: string; forceAppids?: string[] }
 >("set_cloud_sync_force");
+
+export interface CloudRedirectActionResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  cloudredirect?: CloudRedirectStatus;
+  detail?: Record<string, any>;
+}
+
+export const enableCloudRedirect = callable<
+  [], CloudRedirectActionResponse
+>("enable_cloudredirect");

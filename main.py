@@ -1404,6 +1404,527 @@ def _cloud_force_appids(conf=None):
     return set(str(x) for x in (conf.get("force_appids") or []) if str(x).isdigit())
 
 
+# ---------------- 方案 B：CloudRedirect 注入（DroidDeck arm64 移植版） ----------------
+# 与方案 A（WebDAV 手动搬运）互斥：启用 B 后写 CloudRedirect 配置 + droiddeck-env
+# LD_PRELOAD + SLSsteam DisableCloud=no，A 的 cloudredirect_status 检测到 B 后自动拒绝
+# 同步任务并跳过自动同步。B 使用自己的远端目录布局（URL 下 CloudRedirect/），
+# WebDAV 账号复用 settings.json 的 cloud 配置。启用/停用都需要重启 Steam 会话生效。
+
+_DD_PACKAGES = ("com.antutu.benchmark.full", "com.ludashi.benchmark",
+                "com.tencent.ig", "com.droiddeck.launcher")
+_CR_LOCK = threading.Lock()
+_CR_STATE_FILE = "cloudredirect_state.json"
+
+
+def _cr_plugin_so():
+    return os.path.join(_PLUGIN_DIR, "third_party", "cloud_redirect",
+                        "cloud_redirect.so")
+
+
+def _cr_state_path():
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, _CR_STATE_FILE)
+
+
+def _cr_config_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = xdg if xdg.startswith("/") else os.path.join(HOME, ".config")
+    return os.path.join(base, "CloudRedirect")
+
+
+def _cr_install_dir():
+    return os.path.join(HOME, ".local", "share", "CloudRedirect")
+
+
+def _cr_installed_so():
+    return os.path.join(_cr_install_dir(), "cloud_redirect.so")
+
+
+def _cr_atomic_write(path, text, mode=None):
+    path = str(path)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".sfftmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    elif os.path.isfile(path):
+        try:
+            shutil.copymode(path, tmp)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def _cr_load_state():
+    try:
+        with open(_cr_state_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cr_save_state(state):
+    try:
+        os.makedirs(os.path.dirname(_cr_state_path()), exist_ok=True)
+        _cr_atomic_write(_cr_state_path(),
+                         json.dumps(state, ensure_ascii=False, indent=1),
+                         0o600)
+    except Exception:
+        pass
+
+
+def _cr_pkg_from_path(path):
+    text = str(path or "")
+    marker = "/data/data/"
+    if marker in text:
+        name = text.rsplit(marker, 1)[1].split("/", 1)[0]
+        if name:
+            return name
+    marker = "/data/user/"
+    if marker in text:
+        parts = text.rsplit(marker, 1)[1].split("/")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1]:
+            return parts[1]
+    return ""
+
+
+def _cr_host_prefix():
+    """定位 DroidDeck 宿主的 linuxfs 前缀（用于 droiddeck-env 的 LD_PRELOAD 路径）。"""
+    override = os.environ.get("SFF_CR_HOST_PREFIX", "").strip()
+    if override:
+        return override.rstrip("/")
+    try:
+        hf = os.path.join(HOME, ".config", "slssteam-decky", "host-prefix")
+        if os.path.isfile(hf):
+            val = open(hf, "r", encoding="utf-8").read().strip()
+            if val:
+                return val.rstrip("/")
+    except Exception:
+        pass
+    try:
+        env_root = (os.environ.get("DDNATV_ROOT") or "").strip()
+        if env_root.rstrip("/").endswith("/files/linuxfs"):
+            return env_root.rstrip("/")
+    except Exception:
+        pass
+    for pkg in _DD_PACKAGES:
+        for cand in ("/data/data/%s/files/linuxfs" % pkg,
+                     "/data/user/0/%s/files/linuxfs" % pkg):
+            try:
+                if os.path.isdir(cand):
+                    return cand
+            except Exception:
+                continue
+    try:
+        sls = detect_sls_dir() or ""
+        marker = "/files/linuxfs"
+        if marker in sls:
+            cand = sls.split(marker, 1)[0] + marker
+            if os.path.isdir(cand):
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _cr_env_candidates():
+    pkg = _cr_pkg_from_path(_cr_host_prefix())
+    pkgs = [pkg] if pkg else list(_DD_PACKAGES)
+    out = []
+    for p in pkgs:
+        out.extend([
+            "/root/Storage/Android/data/%s/files/droiddeck-env" % p,
+            "/storage/emulated/0/Android/data/%s/files/droiddeck-env" % p,
+            "/data/data/%s/files/droiddeck-env" % p,
+            "/data/user/0/%s/files/droiddeck-env" % p,
+        ])
+    return out
+
+
+def _cr_env_file():
+    override = os.environ.get("SFF_CR_DROIDDECK_ENV", "").strip()
+    if override:
+        return override
+    cands = _cr_env_candidates()
+    for cand in cands:
+        try:
+            if os.path.isfile(cand):
+                return cand
+        except Exception:
+            continue
+    return cands[0] if cands else ""
+
+
+def _cr_read_env_preload():
+    path = _cr_env_file()
+    try:
+        if path and os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line.startswith("LD_PRELOAD="):
+                        return line.split("=", 1)[1]
+    except Exception:
+        pass
+    return ""
+
+
+def _cr_host_so():
+    """droiddeck-env 里要写入的宿主侧 cloud_redirect.so 路径。"""
+    prefix = _cr_host_prefix()
+    if not prefix:
+        raise RuntimeError(
+            "无法定位 DroidDeck linuxfs 宿主路径，不能写入 LD_PRELOAD "
+            "（可设置 SFF_CR_HOST_PREFIX）")
+    return prefix.rstrip("/") + _cr_installed_so()
+
+
+def _cr_env_update(inject):
+    """在 droiddeck-env 的 LD_PRELOAD 中加入/移除 cloud_redirect.so（保留其它项）。"""
+    path = _cr_env_file()
+    if not path or not os.path.isfile(path):
+        raise ValueError("找不到 droiddeck-env：{}".format(path or "(无候选)"))
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        raw_lines = [ln.rstrip("\r\n") for ln in fh]
+    host_so = _cr_host_so() if inject else ""
+    out = []
+    found = False
+    for line in raw_lines:
+        if line.startswith("LD_PRELOAD="):
+            found = True
+            vals = [v for v in line.split("=", 1)[1].split(":")
+                    if v and "cloud_redirect" not in v]
+            if inject:
+                # 必须插到 LD_PRELOAD 最前面：glibc 对 preload 的构造函数按列表
+                # 反序初始化（且符号查找偏向靠后的库）。cloud_redirect.so 的
+                # OnLoad 依赖 DroidDeck 的 libddnatv-hook/fopen 钩子已完成初始化，
+                # 放在末尾会导致它最先构造，fopen("/proc/...") 被未初始化的钩子
+                # 拦下，判断失败、OnLoad 提前返回，同时子进程继续继承本库。
+                vals.insert(0, host_so)
+            if vals:
+                out.append("LD_PRELOAD=" + ":".join(vals))
+            continue
+        out.append(line)
+    if inject and not found:
+        out.append("LD_PRELOAD=" + host_so)
+    text = "\n".join(out) + "\n"
+    _cr_atomic_write(path, text, None)
+    return {"envPath": path, "hostSo": host_so}
+
+
+def _cr_sls_config_path():
+    try:
+        sls_dir = detect_sls_dir() or ""
+    except Exception:
+        sls_dir = ""
+    return os.path.join(sls_dir, "config.yaml") if sls_dir else ""
+
+
+def _cr_get_sls_disable_line(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if re.match(r"^\s*DisableCloud\s*:", line):
+                    return line.rstrip("\r\n")
+    except Exception:
+        pass
+    return ""
+
+
+def _cr_set_sls_disable_line(path, replacement):
+    """把 config.yaml 的 DisableCloud 行替换为 replacement（空串 = 删除该行）。"""
+    if not path or not os.path.isfile(path):
+        raise ValueError("找不到 SLSsteam 配置：{}".format(path or "(空)"))
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    had_trailing = text.endswith("\n")
+    lines = text.splitlines()
+    out = []
+    found = False
+    for line in lines:
+        if re.match(r"^\s*DisableCloud\s*:", line):
+            found = True
+            if replacement:
+                out.append(replacement)
+            continue
+        out.append(line)
+    if replacement and not found:
+        out.append(replacement)
+    new_text = "\n".join(out) + ("\n" if (had_trailing or replacement) else "")
+    _cr_atomic_write(path, new_text, None)
+
+
+def _cr_namespace_appids():
+    """已安装且判定为「非 Steam 真拥有」的 AppID（交给 CloudRedirect 接管）。"""
+    try:
+        steam_root = detect_steam_root()
+        sls_dir = detect_sls_dir()
+    except Exception:
+        steam_root, sls_dir = None, ""
+    if not steam_root:
+        return []
+    installed = []
+    try:
+        if sff_library is not None:
+            installed = [str(g.get("appid")) for g in
+                         (sff_library.list_installed(steam_root, sls_dir) or [])]
+        elif cloud_sync is not None:
+            installed = sorted(str(a) for a in
+                               cloud_sync.installed_appids(steam_root))
+    except Exception:
+        installed = []
+    installed = [a for a in installed if a.isdigit()]
+    owned = {}
+    try:
+        owned = _cloud_owned_map(steam_root, sls_dir, installed)
+    except Exception:
+        owned = {}
+    return [a for a in installed if not bool((owned or {}).get(a, False))]
+
+
+def _cr_write_namespace_file():
+    """写 CloudRedirect 可读的未拥有 AppID 名单，返回数量与列表。"""
+    config_dir = _cr_config_dir()
+    os.makedirs(config_dir, exist_ok=True)
+    names = _cr_namespace_appids()
+    ns_lines = ["# SFF Deck 方案 B：CloudRedirect 接管的未拥有 AppID（每行一个）"]
+    ns_lines.extend(names)
+    ns_path = os.path.join(config_dir, "namespace_apps.txt")
+    _cr_atomic_write(ns_path, "\n".join(ns_lines) + "\n", 0o600)
+    return {"namespacePath": ns_path, "namespaceCount": len(names),
+            "namespaceAppids": names}
+
+
+def _cr_refresh_namespace_if_enabled():
+    """方案 B 配置存在时刷新接管名单（CloudRedirect 运行中也能热加载新增 AppID）。"""
+    cfg_path = os.path.join(_cr_config_dir(), "config.json")
+    if not os.path.isfile(cfg_path):
+        return None
+    return _cr_write_namespace_file()
+
+
+def _cr_write_cloudredirect_files():
+    """写 CloudRedirect config.json / webdav_credentials.json / namespace_apps.txt。"""
+    conf = _cloud_conf()
+    url = str(conf.get("url") or "").strip()
+    if not url:
+        raise ValueError("还没有配置 WebDAV 地址：请先在下方「WebDAV 配置」填写并保存")
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("WebDAV 地址必须 http:// 或 https:// 开头")
+    config_dir = _cr_config_dir()
+    os.makedirs(config_dir, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    creds = {
+        "url": url,
+        "username": str(conf.get("username") or ""),
+        "password": str(conf.get("password") or ""),
+        "auth": "basic",
+        "key_prefix": str(conf.get("key_prefix") or "sff-deck"),
+        "allow_insecure_http": bool(conf.get("allow_insecure_http", True)),
+        "allow_insecure_tls": bool(conf.get("allow_insecure_tls", True)),
+        "timeout_sec": 0,
+        "extra_headers": [],
+    }
+    creds_path = os.path.join(config_dir, "webdav_credentials.json")
+    _cr_atomic_write(creds_path, json.dumps(creds, ensure_ascii=False, indent=1),
+                     0o600)
+    cfg = {
+        "provider": "webdav",
+        "token_paths": {"webdav": creds_path},
+        "notifications_enabled": False,
+        "stats_sync_enabled": False,
+    }
+    cfg_path = os.path.join(config_dir, "config.json")
+    _cr_atomic_write(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=1),
+                     0o600)
+    ns_info = _cr_write_namespace_file()
+    return {"configDir": config_dir, "configPath": cfg_path,
+            "credentialsPath": creds_path,
+            "namespacePath": ns_info["namespacePath"],
+            "namespaceCount": ns_info["namespaceCount"],
+            "namespaceAppids": ns_info["namespaceAppids"]}
+
+
+def _cr_install_so():
+    src = _cr_plugin_so()
+    if not os.path.isfile(src):
+        raise RuntimeError("插件包缺少 third_party/cloud_redirect/cloud_redirect.so"
+                           "（请重新安装完整插件 zip）")
+    dst = _cr_installed_so()
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".sfftmp"
+    shutil.copyfile(src, tmp)
+    try:
+        os.chmod(tmp, 0o755)
+    except OSError:
+        pass
+    os.replace(tmp, dst)
+    return {"soPath": dst, "soSize": os.path.getsize(dst)}
+
+
+def _cr_enable():
+    """启用方案 B：安装 .so + 写配置/凭据/名单 + SLS DisableCloud=no + LD_PRELOAD。"""
+    with _CR_LOCK:
+        state = _cr_load_state()
+        so_info = _cr_install_so()
+        files_info = _cr_write_cloudredirect_files()
+        sls_path = _cr_sls_config_path()
+        if not sls_path or not os.path.isfile(sls_path):
+            raise ValueError("找不到 SLSsteam config.yaml：{}".format(
+                sls_path or "(未知路径)"))
+        rt_dir = decky.DECKY_PLUGIN_RUNTIME_DIR
+        os.makedirs(rt_dir, exist_ok=True)
+        backup = os.path.join(rt_dir, "cloudredirect_sls_config.bak")
+        if not state.get("slsBackupPath"):
+            try:
+                shutil.copy2(sls_path, backup)
+                state["slsBackupPath"] = backup
+            except Exception:
+                pass
+        if "slsDisableLine" not in state:
+            state["slsDisableLine"] = _cr_get_sls_disable_line(sls_path)
+        old_line = _cr_get_sls_disable_line(sls_path)
+        env_done = False
+        try:
+            _cr_set_sls_disable_line(sls_path, "DisableCloud: no")
+            env_info = _cr_env_update(True)
+            env_done = True
+        except Exception:
+            try:
+                _cr_set_sls_disable_line(sls_path, old_line)
+            except Exception:
+                pass
+            if env_done:
+                try:
+                    _cr_env_update(False)
+                except Exception:
+                    pass
+            raise
+        state["enabled"] = True
+        state["enabledAt"] = int(time.time())
+        _cr_save_state(state)
+        return {"so": so_info, "files": files_info, "env": env_info,
+                "slsConfigPath": sls_path}
+
+
+def _cr_disable():
+    """停用方案 B：移除 LD_PRELOAD、恢复 SLS DisableCloud、删除 CloudRedirect 配置。"""
+    with _CR_LOCK:
+        state = _cr_load_state()
+        errors = []
+        try:
+            _cr_env_update(False)
+        except Exception as exc:
+            errors.append("移除 LD_PRELOAD 失败：{}".format(exc))
+        sls_path = _cr_sls_config_path()
+        if sls_path and os.path.isfile(sls_path):
+            try:
+                prev = state.get("slsDisableLine", "")
+                _cr_set_sls_disable_line(sls_path, prev)
+            except Exception as exc:
+                errors.append("恢复 SLS 配置失败：{}".format(exc))
+        config_dir = _cr_config_dir()
+        for name in ("config.json", "webdav_credentials.json",
+                     "namespace_apps.txt"):
+            try:
+                os.unlink(os.path.join(config_dir, name))
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                errors.append("删除 {} 失败：{}".format(name, exc))
+        state["enabled"] = False
+        state.pop("slsDisableLine", None)
+        state["disabledAt"] = int(time.time())
+        _cr_save_state(state)
+        if errors:
+            raise RuntimeError("；".join(errors))
+        return {"envPath": _cr_env_file(), "slsConfigPath": sls_path}
+
+
+def _cr_sync_webdav_if_enabled():
+    """B 启用状态时，把方案 A 页保存的 WebDAV 配置同步给 CloudRedirect。"""
+    try:
+        cfg_path = os.path.join(_cr_config_dir(), "config.json")
+        if not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if str((cfg or {}).get("provider") or "").lower() not in ("webdav", "dav"):
+            return None
+        return _cr_write_cloudredirect_files()
+    except Exception:
+        return None
+
+
+def _cr_status_extra():
+    """cloudredirect_status() + 插件侧诊断字段（B 页面展示用）。"""
+    base = {}
+    try:
+        if cloud_sync is not None:
+            base = dict(cloud_sync.cloudredirect_status() or {})
+    except Exception:
+        base = {}
+    config_dir = _cr_config_dir()
+    cfg_path = os.path.join(config_dir, "config.json")
+    provider = ""
+    try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                provider = str(cfg.get("provider") or "").strip()
+    except Exception:
+        provider = ""
+    env_path = _cr_env_file()
+    preload = _cr_read_env_preload()
+    env_injected = "cloud_redirect" in preload
+    so_path = _cr_installed_so()
+    so_exists = os.path.isfile(so_path)
+    ns_path = os.path.join(config_dir, "namespace_apps.txt")
+    ns_count = 0
+    try:
+        if os.path.isfile(ns_path):
+            with open(ns_path, "r", encoding="utf-8") as fh:
+                ns_count = sum(1 for ln in fh
+                               if ln.strip() and not ln.lstrip().startswith("#"))
+    except Exception:
+        ns_count = 0
+    sls_line = _cr_get_sls_disable_line(_cr_sls_config_path())
+    sls_value = sls_line.split(":", 1)[1].split("#", 1)[0].strip().lower() if ":" in sls_line else ""
+    try:
+        webdav_ready = bool(str(_cloud_conf().get("url") or "").strip())
+    except Exception:
+        webdav_ready = False
+    base.update({
+        "pluginManaged": bool(provider) or env_injected,
+        "provider": provider or str(base.get("provider") or ""),
+        "configPath": cfg_path,
+        "configDir": config_dir,
+        "envPath": env_path,
+        "envInjected": bool(env_injected),
+        "soInstalled": bool(so_exists),
+        "soSize": os.path.getsize(so_path) if so_exists else 0,
+        "namespaceCount": ns_count,
+        "slsDisableCloud": sls_value,
+        "webdavReady": bool(webdav_ready),
+        "hostPrefix": _cr_host_prefix(),
+    })
+    base["enabled"] = bool(
+        env_injected or (provider and provider.lower() not in ("local", "none")))
+    return base
+
+
 # 0.1.48：console_log 的 (size, mtime) 没变 → 复用上次结果；
 # 每 ~75 秒才全量读一次（含 /proc 扫描）。
 _CLOUD_RUNNING_STATE = {}
@@ -3173,6 +3694,10 @@ class Plugin:
                 row["forced"] = bool(appid in forced)
                 row["running"] = bool(appid in running)
             state = _load_cloud_state()
+            try:
+                await asyncio.to_thread(_cr_refresh_namespace_if_enabled)
+            except Exception:
+                decky.logger.exception("refresh cloudredirect namespace failed")
             return {
                 "ok": True,
                 "configured": configured,
@@ -3186,7 +3711,7 @@ class Plugin:
                 },
                 "steamRoot": steam_root,
                 "steamRunning": cloud_sync.steam_running(),
-                "cloudredirect": cloud_sync.cloudredirect_status(),
+                "cloudredirect": _cr_status_extra(),
                 "currentAccount": account,
                 "rows": rows,
                 "localAccounts": overview.get("local_accounts") or [],
@@ -3232,9 +3757,57 @@ class Plugin:
             if not save_settings(settings):
                 return {"ok": False, "code": "save_failed",
                         "message": "设置写盘失败"}
+            try:
+                _cr_sync_webdav_if_enabled()
+            except Exception:
+                decky.logger.exception("sync cloudredirect webdav failed")
             return {"ok": True, "config": conf}
         except Exception as exc:
             decky.logger.exception("set_cloud_sync_config failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def enable_cloudredirect(self) -> dict:
+        """启用方案 B（CloudRedirect 注入）：写配置/凭据/名单 + LD_PRELOAD + SLS DisableCloud=no。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            info = await asyncio.to_thread(_cr_enable)
+            _CLOUD_OVERVIEW_CACHE.clear()
+            return _json_safe({
+                "ok": True,
+                "code": "ok",
+                "message": ("方案 B（CloudRedirect）已启用：WebDAV 配置与接管列表已写入，"
+                            "droiddeck-env 已注入 cloud_redirect.so，SLSsteam DisableCloud=no；"
+                            "方案 A 已自动停用。请完全退出并重启 Steam 会话后生效。"),
+                "cloudredirect": _cr_status_extra(),
+                "detail": info,
+            })
+        except ValueError as exc:
+            return {"ok": False, "code": "not_ready", "message": str(exc)}
+        except Exception as exc:
+            decky.logger.exception("enable_cloudredirect failed")
+            return {"ok": False, "code": "internal", "message": str(exc)}
+
+    async def disable_cloudredirect(self) -> dict:
+        """停用方案 B：移除 LD_PRELOAD、恢复 SLS 配置并删除 CloudRedirect 配置。"""
+        if not _ensure_engine():
+            return {"ok": False, "code": "engine_missing",
+                    "message": _ENGINE_ERROR}
+        try:
+            info = await asyncio.to_thread(_cr_disable)
+            _CLOUD_OVERVIEW_CACHE.clear()
+            return _json_safe({
+                "ok": True,
+                "code": "ok",
+                "message": ("方案 B（CloudRedirect）已停用：droiddeck-env 注入已移除、"
+                            "SLSsteam 配置已恢复；请完全退出并重启 Steam 会话后生效，"
+                            "之后可重新使用方案 A。"),
+                "cloudredirect": _cr_status_extra(),
+                "detail": info,
+            })
+        except Exception as exc:
+            decky.logger.exception("disable_cloudredirect failed")
             return {"ok": False, "code": "internal", "message": str(exc)}
 
     async def set_cloud_sync_auto(self, enabled: bool = True) -> dict:
