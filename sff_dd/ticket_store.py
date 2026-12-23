@@ -55,6 +55,7 @@ __all__ = [
     "load_snapshot_meta",
     "capture_snapshot",
     "auto_capture",
+    "auto_capture_app",
     "auto_restore",
     "load_state",
     "set_auto_restore",
@@ -1163,6 +1164,33 @@ def auto_capture(sls_dir, base_dir, appids=None, names=None):
             except Exception:
                 pass
         return changed
+
+
+def auto_capture_app(sls_dir, base_dir, appid, name=""):
+    """单 AppID 自动捕获：缓存完整且变化时更新快照，返回更新的 appid（未变返回空串）。"""
+    appid = _norm_appid(appid)
+    with _LOCK:
+        state_data = load_state(base_dir)
+        state_dirty = False
+        try:
+            current = _read_state_internal(sls_dir, appid)
+        except Exception:
+            return ""
+        if not current["full"]:
+            return ""
+        if state_data["suppressed"].pop(appid, None) is not None:
+            state_dirty = True
+        changed = False
+        try:
+            changed = bool(capture_snapshot(sls_dir, base_dir, appid, name or ""))
+        except Exception:
+            changed = False
+        if state_dirty:
+            try:
+                _save_state(base_dir, state_data)
+            except Exception:
+                pass
+        return appid if changed else ""
 
 
 def auto_restore(sls_dir, base_dir, appids, names=None):

@@ -17,10 +17,11 @@ SLSsteam（`sls-upstream/src/feats/ticket.cpp`）已内置票据缓存：
 * 启动游戏前 `Ticket::launchApp` 读取 AppTicket 缓存并注入；加密票据请求失败时
   `recvEncryptedAppTicket` 用缓存改写响应；`hkClientUser_GetSteamId` 按缓存 `steamId` 自动伪装；
 * 缓存按 AppID 命名、不按账号区分：切回未购买账号后文件仍在，因此「拥有者玩一次 → 切回 → 自动授权」成立；
-* 「自动模式」默认关闭：关闭时后台 watchdog 不启动（不轮询、不捕获、不恢复）；
-  打开后 watchdog 每 60 秒自动捕获完整票据对到 `<runtime>/tickets/snapshots/<appid>.json`，
-  已装游戏缓存缺失/不完整且未被手动清除抑制时自动补回。手动「清除授权」会设置抑制标记，
-  直到再次捕获到新票据或手动恢复。
+* 「自动模式」默认关闭：关闭时不启动票据监听（不捕获、不恢复）；
+  打开后启动时做一次兜底同步（捕获快照 + 补回缺失缓存），之后轻量监听 Steam `console_log.txt`
+  的游戏退出事件（15 秒 stat 一次，有变化才解析 `Game process removed`），只对退出的 AppID
+  更新 `<runtime>/tickets/snapshots/<appid>.json`，缓存缺失/不完整时用快照补回。
+  手动「清除授权」会设置抑制标记，直到再次捕获到新票据或手动恢复。
 
 ## 2. 授权文件格式
 
@@ -69,7 +70,7 @@ eticket (<字节数> bytes): <hex>
   * `backups/<appid>/<ns>.json`：改动前原始缓存文件（含不存在状态），权限 0600；
   * `snapshots/<appid>.json`：自动捕获的最新完整快照；
   * `records.json`：使用记录，最多 100 条；
-  * `state.json`：`autoRestore` 自动模式开关（默认 `false`，不启动 watchdog）、`suppressed`（手动清除抑制）；
+  * `state.json`：`autoRestore` 自动模式开关（默认 `false`，不启动票据监听）、`suppressed`（手动清除抑制）；
 * 所有写操作串行（可重入锁），先备份再原子写（tmp + fsync + os.replace），回读校验失败整组回滚；
 * 不记录票据字节到日志，备份/导出文件按 0600 创建，不联网上传。
 

@@ -661,7 +661,7 @@ class TicketRpcTest(unittest.TestCase):
         # 默认关闭：tick 不做任何捕获
         self.main._ticket_auto_tick()
         self.assertFalse(ts.load_snapshot_meta(self.base, APP_ID)["exists"])
-        with mock.patch.object(self.main, "_start_ticket_watchdog") as start:
+        with mock.patch.object(self.main, "_start_ticket_watcher") as start:
             r = asyncio.run(self._get("set_ticket_auto", True))
             self.assertTrue(r["ok"])
             self.assertTrue(r["autoRestore"])
@@ -672,7 +672,7 @@ class TicketRpcTest(unittest.TestCase):
         r = asyncio.run(self._get("set_ticket_auto", False))
         self.assertTrue(r["ok"])
         self.assertFalse(r["autoRestore"])
-        self.assertTrue(self.main._TICKET_WATCHDOG_STOP.is_set())
+        self.assertTrue(self.main._TICKET_WATCHER_STOP.is_set())
 
     def test_auto_tick_captures_snapshot_and_auto_restores(self):
         self.assertTrue(asyncio.run(self._get("apply_ticket", "", self.txt_path,
@@ -693,6 +693,37 @@ class TicketRpcTest(unittest.TestCase):
         self.assertEqual([r["appId"] for r in out["restored"]], [str(APP_ID)])
         self.assertEqual(self.main.ticket_store.read_cache_state(
             self.sls, APP_ID)["status"], "full")
+        self.assertEqual(ts._capture_raw_pair(self.sls, APP_ID), raw)
+
+
+    def test_ticket_extract_exit_appids_parses_console_log(self):
+        text = ("Game process added : AppID 111\n"
+                "Game process removed : AppID 123\n"
+                "Game process removed: AppID 456\n"
+                "Game process removed : AppID 123\n")
+        self.assertEqual(self.main._ticket_extract_exit_appids(text),
+                         ["123", "456"])
+
+    def test_ticket_process_app_exit_restores_missing_cache(self):
+        self.assertTrue(asyncio.run(self._get(
+            "apply_ticket", "", self.txt_path, "ticket", ""))["ok"])
+        ts.set_auto_restore(self.base, True)
+        self.main.ticket_store.auto_capture(
+            self.sls, self.base, appids=[str(APP_ID)],
+            names={str(APP_ID): "Test Game"})
+        self.assertTrue(ts.load_snapshot_meta(self.base, APP_ID)["exists"])
+        raw = ts._capture_raw_pair(self.sls, APP_ID)
+        ts.clear_ticket(self.sls, self.base, APP_ID)
+        st = ts.load_state(self.base)
+        st["suppressed"].clear()
+        ts._save_state(self.base, st)
+        self.assertNotEqual(ts.read_cache_state(self.sls, APP_ID)["status"],
+                            "full")
+        with mock.patch.object(self.main, "_ticket_installed_names_cached",
+                               return_value={str(APP_ID): "Test Game"}):
+            self.main._ticket_process_app_exit(str(APP_ID))
+        self.assertEqual(ts.read_cache_state(self.sls, APP_ID)["status"],
+                         "full")
         self.assertEqual(ts._capture_raw_pair(self.sls, APP_ID), raw)
 
 

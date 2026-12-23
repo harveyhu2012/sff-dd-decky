@@ -2425,9 +2425,9 @@ def _list_installed():
 
 
 # ---------------- D加密授权（SLS 票据缓存 / 自动快照 / 手动导入导出） ----------------
-_TICKET_TICK_SECONDS = 60
-_TICKET_WATCHDOG_STOP = threading.Event()
-_TICKET_WATCHDOG_THREAD = None
+_TICKET_EXIT_POLL_SECONDS = 15
+_TICKET_WATCHER_STOP = threading.Event()
+_TICKET_WATCHER_THREAD = None
 _TICKET_INSTALLED_NAMES = {}
 _TICKET_INSTALLED_AT = 0.0
 _TICKET_INSTALLED_TTL = 60.0
@@ -2722,28 +2722,125 @@ def _ticket_auto_tick():
         decky.logger.info("[D加密授权] 自动恢复检查失败：%s", exc)
 
 
-def _ticket_watchdog_loop(stop_event):
-    while not stop_event.is_set():
+_GAME_PROCESS_REMOVED_RE = re.compile(
+    r"Game process removed\s*:\s*AppID\s*(\d+)", re.I)
+
+
+def _ticket_extract_exit_appids(text):
+    """从 console_log 文本里提取游戏退出事件（Game process removed）的 AppID。"""
+    out = []
+    seen = set()
+    for m in _GAME_PROCESS_REMOVED_RE.finditer(str(text or "")):
+        appid = m.group(1)
+        if appid not in seen:
+            seen.add(appid)
+            out.append(appid)
+    return out
+
+
+def _ticket_process_app_exit(appid):
+    """游戏退出后只处理该 AppID：缓存有变化就更新快照；缓存缺失则用快照恢复。"""
+    appid = str(appid or "").strip()
+    if not appid.isdigit():
+        return
+    if not _ensure_engine() or ticket_store is None or ticket_auth is None:
+        return
+    base = _ticket_base_dir()
+    try:
+        if not bool(ticket_store.load_state(base).get("autoRestore", False)):
+            return
+    except Exception:
+        return
+    sls_dir = detect_sls_dir()
+    names = _ticket_installed_names_cached()
+    name = names.get(appid, "")
+    try:
+        changed = ticket_store.auto_capture_app(sls_dir, base, appid, name)
+        if changed:
+            decky.logger.info("[D加密授权] 自动更新票据快照：%s", changed)
+    except Exception as exc:
+        decky.logger.info("[D加密授权] 自动捕获失败 %s：%s", appid, exc)
+    try:
+        result = ticket_store.auto_restore(
+            sls_dir, base, [appid], names={appid: name})
+        for item in result.get("restored") or []:
+            decky.logger.info("[D加密授权] 已自动恢复缓存票据：%s",
+                              item.get("appId"))
+        for item in result.get("errors") or []:
+            decky.logger.info("[D加密授权] 自动恢复失败 %s：%s",
+                              item.get("appId"), item.get("message"))
+    except Exception as exc:
+        decky.logger.info("[D加密授权] 自动恢复启动失败：%s", exc)
+
+
+def _ticket_console_log_path():
+    root = detect_steam_root()
+    if not root:
+        return ""
+    return os.path.join(str(root), "logs", "console_log.txt")
+
+
+def _ticket_watch_console_log(stop_event, run_initial=False):
+    """轻量监听 Steam console_log：每 15 秒只 stat 一次，有变化才处理退出事件。"""
+    if run_initial:
         try:
             _ticket_auto_tick()
         except Exception as exc:
-            decky.logger.info("[D加密授权] watchdog tick 异常：%s", exc)
-        if stop_event.wait(_TICKET_TICK_SECONDS):
+            decky.logger.info("[D加密授权] 启动兜底同步异常：%s", exc)
+    path = ""
+    offset = None
+    pending = ""
+    while not stop_event.is_set():
+        try:
+            new_path = _ticket_console_log_path()
+            if new_path != path:
+                path = new_path
+                offset = None
+                pending = ""
+            if path and os.path.isfile(path):
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = -1
+                if size >= 0:
+                    if offset is None:
+                        offset = size
+                        pending = ""
+                    elif size < offset:
+                        offset = 0
+                        pending = ""
+                    if size > offset:
+                        with open(path, "rb") as fh:
+                            fh.seek(offset)
+                            chunk = fh.read(min(size - offset, 512 * 1024))
+                        offset += len(chunk)
+                        chunk_text = pending + chunk.decode("utf-8", "ignore")
+                        cut = chunk_text.rfind("\n")
+                        if cut >= 0:
+                            complete = chunk_text[:cut + 1]
+                            pending = chunk_text[cut + 1:]
+                            for appid in _ticket_extract_exit_appids(complete):
+                                _ticket_process_app_exit(appid)
+                        else:
+                            pending = chunk_text[-65536:]
+        except Exception as exc:
+            decky.logger.info("[D加密授权] 退出事件监听异常：%s", exc)
+        if stop_event.wait(_TICKET_EXIT_POLL_SECONDS):
             break
 
 
-def _start_ticket_watchdog():
-    global _TICKET_WATCHDOG_THREAD, _TICKET_WATCHDOG_STOP
-    if (_TICKET_WATCHDOG_THREAD is not None
-            and _TICKET_WATCHDOG_THREAD.is_alive()
-            and not _TICKET_WATCHDOG_STOP.is_set()):
+def _start_ticket_watcher(run_initial=True):
+    global _TICKET_WATCHER_THREAD, _TICKET_WATCHER_STOP
+    if (_TICKET_WATCHER_THREAD is not None
+            and _TICKET_WATCHER_THREAD.is_alive()
+            and not _TICKET_WATCHER_STOP.is_set()):
         return
-    _TICKET_WATCHDOG_STOP = threading.Event()
-    stop_event = _TICKET_WATCHDOG_STOP
-    _TICKET_WATCHDOG_THREAD = threading.Thread(
-        target=_ticket_watchdog_loop, args=(stop_event,),
-        name="sff-ticket-watchdog", daemon=True)
-    _TICKET_WATCHDOG_THREAD.start()
+    _TICKET_WATCHER_STOP = threading.Event()
+    stop_event = _TICKET_WATCHER_STOP
+    _TICKET_WATCHER_THREAD = threading.Thread(
+        target=_ticket_watch_console_log, args=(stop_event, bool(run_initial)),
+        name="sff-ticket-watcher", daemon=True)
+    _TICKET_WATCHER_THREAD.start()
 
 
 # ---------------- key 池（depotkeys.db）后台刷新 ----------------
@@ -2979,24 +3076,24 @@ class Plugin:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
             decky.logger.info("SFF Deck backend started（引擎已加载）")
-        # D加密授权：自动模式默认关闭（不启动 watchdog）；开启后每 60 秒自动捕获/恢复
+        # D加密授权：自动模式默认关闭；开启后启动兜底同步 + 监听游戏退出事件
         try:
             if _ensure_engine() and ticket_store is not None:
                 auto_on = bool(
                     ticket_store.load_state(_ticket_base_dir()).get(
                         "autoRestore", False))
                 if auto_on:
-                    _start_ticket_watchdog()
+                    _start_ticket_watcher()
                     decky.logger.info(
-                        "D加密授权 自动模式已开启（周期 %s 秒）",
-                        _TICKET_TICK_SECONDS)
+                        "D加密授权 自动模式已开启（启动兜底 + 退出事件监听，%s 秒轮询日志）",
+                        _TICKET_EXIT_POLL_SECONDS)
                 else:
-                    decky.logger.info("D加密授权 自动模式默认关闭（后台 watchdog 未启动）")
+                    decky.logger.info("D加密授权 自动模式默认关闭（票据监听未启动）")
         except Exception:
-            decky.logger.exception("start ticket watchdog failed")
+            decky.logger.exception("start ticket watcher failed")
 
     async def _unload(self):
-        _TICKET_WATCHDOG_STOP.set()
+        _TICKET_WATCHER_STOP.set()
         decky.logger.info("SFF Deck backend stopped")
 
     async def _uninstall(self):
@@ -3742,9 +3839,9 @@ class Plugin:
             value = await asyncio.to_thread(
                 ticket_store.set_auto_restore, _ticket_base_dir(), bool(enabled))
             if value:
-                _start_ticket_watchdog()
+                _start_ticket_watcher()
             else:
-                _TICKET_WATCHDOG_STOP.set()
+                _TICKET_WATCHER_STOP.set()
             return {"ok": True, "autoRestore": bool(value)}
         except Exception as exc:
             decky.logger.exception("set_ticket_auto failed")
