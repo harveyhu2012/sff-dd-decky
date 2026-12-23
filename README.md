@@ -20,6 +20,19 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
     只装 manifest 的 zip；
   - 预览会显示 key / gid 摘要、DLC 分组、本地 manifest 命中数（`N/M`）、「将固定 gid」与冲突提示；
   - 解析 / 导入期间有状态提示（正在解析 zip / 正在保存 lua / 正在建立下载任务 / 正在跳转队列）。
+- **D 加密授权（Denuvo Authorization，2026-12-23）**：`sff_dd/ticket_auth.py` + `ticket_store.py`
+  - **自动授权（主线）**：真正拥有游戏的账号在 SLSsteam 启动并进入游戏一次 → SLS 自带
+    `ticket.cpp` 自动落盘 `<slsDir>/cache/ticket_<appid>.yaml` 与 `encryptedTicket_<appid>.yaml`
+    （AppTicket 原始字节 / 序列化 `EncryptedAppTicket` protobuf，`version: 2`）；切回未购买账号后
+    SLS 启动时自动注入/改写加密票据。插件后台 watchdog 每 10 秒自动快照完整票据，缓存缺失或
+    不完整时自动以最新快照补回（可关；手动「清除授权」会抑制自动恢复，直到再次捕获）。
+  - **手动导入/导出（兜底/迁移）**：支持 FlSteamLua 的 TXT 与 CW 3.0（AES-256-CBC + `CWSQ` 头 +
+    JSON，声明有效期 30 分钟仅作警告，不阻止应用）；扫描 `/sdcard/Download`（深度 2）里的
+    `.cw` 与票据特征 `.txt`，也支持手输路径或粘贴 TXT；预览显示 AppID/所有者 SteamID/票据长度/
+    当前缓存状态/大写身份选择（票据所有者、保留现有缓存身份、当前登录账号）。
+  - 写缓存前自动备份（`<runtime>/tickets/backups/`），原子写 + 回读校验，失败整组回滚；
+    自动快照存 `snapshots/<appid>.json`，使用记录 `records.json`（最多 100 条）；票据字节不写日志。
+  - CW 加解密复用 `_aes_native.py` 的 libcrypto EVP 通道（新增 CBC 加解密）；不可用时 TXT/缓存路径不受影响。
 - **存档同步（v0.1.18 起，方案 A）**：把 `userdata/<账号>/<AppID>/remote` 与 WebDAV
   （坚果云 / AList / OpenList / Nextcloud / 自建）双向搬运。实现是 `sff_dd/cloud_sync.py`（纯标准库），
   **不动 Steam 进程**：上传按 sha256 跳过未变文件；**拉取是两阶段提交**（先下到 `.sff_staging`

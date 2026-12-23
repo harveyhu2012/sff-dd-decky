@@ -462,3 +462,244 @@ export const setCloudSyncForce = callable<
   [appId: string, force: boolean],
   { ok: boolean; code?: string; message?: string; forceAppids?: string[] }
 >("set_cloud_sync_force");
+
+// ---------------- D加密授权（SLS 票据缓存 / 自动快照 / 手动导入导出） ----------------
+export interface TicketInfo {
+  appId: string;
+  steamId: string;
+  source: string;
+  format: string;
+  formatVersion: string;
+  appTicketBytes: number;
+  eTicketBytes: number;
+  eTicketVersion: number;
+  encryptedPayloadBytes: number;
+  createdAt: number;
+  expiresAt: number;
+  hasValidity: boolean;
+  expired: boolean;
+  remainingSeconds: number;
+}
+
+export interface TicketSlotState {
+  exists: boolean;
+  valid: boolean;
+  bytes: number;
+  yamlSteamId: string;
+  ownerSteamId: string;
+  error: string;
+}
+
+export interface TicketCacheState {
+  appId: string;
+  cacheDir: string;
+  ticketPath: string;
+  encryptedPath: string;
+  status: "full" | "partial" | "invalid" | "none" | string;
+  full: boolean;
+  ownerSteamId: string;
+  yamlSteamId: string;
+  identityMismatch: boolean;
+  error: string;
+  ticket: TicketSlotState;
+  encryptedTicket: TicketSlotState;
+}
+
+export interface TicketRecord {
+  appId: string;
+  gameName: string;
+  steamId: string;
+  ownerSteamId: string;
+  source: string;
+  formatVersion: string;
+  formatLabel?: string;
+  operation: string;
+  identityMode: string;
+  appliedAt: number;
+  createdAt: number;
+  expiresAt: number;
+  expiredAtApply: boolean;
+  appTicketBytes: number;
+  eTicketBytes: number;
+  eTicketVersion?: number;
+}
+
+export interface TicketSnapshotMeta {
+  exists: boolean;
+  error?: string;
+  createdAt?: number;
+  ownerSteamId?: string;
+  steamId?: string;
+  gameName?: string;
+  id?: string;
+}
+
+export interface TicketRow {
+  appId: string;
+  name: string;
+  installed: boolean;
+  status: string;
+  full: boolean;
+  error: string;
+  ownerSteamId: string;
+  yamlSteamId: string;
+  identityMismatch: boolean;
+  ticket: TicketSlotState;
+  encryptedTicket: TicketSlotState;
+  source: string;
+  lastRecord?: TicketRecord | null;
+  snapshot?: TicketSnapshotMeta;
+  suppressed: boolean;
+  inCache?: boolean;
+}
+
+export interface TicketBackupItem {
+  id: string;
+  appId: string;
+  kind: "backup" | "snapshot" | string;
+  operation: string;
+  createdAt: number;
+  hasTicket: boolean;
+  hasEncrypted: boolean;
+  ticketBytes: number;
+  eTicketBytes: number;
+  ownerSteamId: string;
+  steamId: string;
+  gameName: string;
+  source: string;
+}
+
+export interface TicketOverviewResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  steamRoot?: string;
+  slsDir?: string;
+  cacheDir?: string;
+  baseDir?: string;
+  currentAccount?: string;
+  currentSteamId64?: string;
+  autoRestore?: boolean;
+  rows?: TicketRow[];
+  backups?: TicketBackupItem[];
+  records?: TicketRecord[];
+}
+
+export interface TicketFileItem {
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  kind: "cw" | "txt" | string;
+  appid?: string;
+}
+
+export interface TicketScanResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  dirs?: string[];
+  files?: TicketFileItem[];
+}
+
+export interface TicketIdentityOption {
+  steamId: string;
+  available: boolean;
+  label?: string;
+}
+
+export interface TicketPreviewResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  ticket?: TicketInfo;
+  current?: TicketCacheState;
+  identityOptions?: Record<string, TicketIdentityOption>;
+  defaultIdentity?: string;
+  warnings?: string[];
+  currentAccount?: string;
+  currentSteamId64?: string;
+}
+
+export interface TicketApplyResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  appId?: string;
+  gameName?: string;
+  ownerSteamId?: string;
+  yamlSteamId?: string;
+  identityMismatch?: boolean;
+  backupId?: string;
+  warnings?: string[];
+  ticket?: TicketInfo;
+}
+
+export interface TicketClearResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  appId?: string;
+  gameName?: string;
+  changed?: boolean;
+  suppressed?: boolean;
+  backupId?: string;
+  warnings?: string[];
+}
+
+export interface TicketExportResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  appId?: string;
+  steamId?: string;
+  format?: string;
+  path?: string;
+  bytes?: number;
+  warning?: string;
+}
+
+export interface TicketRestoreResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  appId?: string;
+  gameName?: string;
+  backupId?: string;
+  kind?: string;
+  changed?: boolean;
+  hasTicket?: boolean;
+  hasEncrypted?: boolean;
+  warnings?: string[];
+}
+
+export interface TicketBackupListResponse {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  items?: TicketBackupItem[];
+}
+
+export const getTicketOverview = callable<[], TicketOverviewResponse>("get_ticket_overview");
+export const scanTicketFiles = callable<[], TicketScanResponse>("scan_ticket_files");
+export const previewTicket = callable<
+  [text: string, path: string], TicketPreviewResponse
+>("preview_ticket");
+export const applyTicket = callable<
+  [text: string, path: string, identity: string, name: string], TicketApplyResponse
+>("apply_ticket");
+export const clearTicket = callable<
+  [appId: string, name: string], TicketClearResponse
+>("clear_ticket");
+export const exportTicket = callable<
+  [appId: string, format: string, path: string], TicketExportResponse
+>("export_ticket");
+export const listTicketBackups = callable<
+  [appId: string], TicketBackupListResponse
+>("list_ticket_backups");
+export const restoreTicketBackup = callable<
+  [backupId: string, name: string], TicketRestoreResponse
+>("restore_ticket_backup");
+export const setTicketAuto = callable<
+  [enabled: boolean], { ok: boolean; code?: string; message?: string; autoRestore?: boolean }
+>("set_ticket_auto");

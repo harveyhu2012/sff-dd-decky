@@ -1,7 +1,7 @@
 // SFF: 类型全部重定义。原上游 provider/queue/lua 管理类型已删除。
 // 数据契约见 src/backend.ts 与后端 main.py。
 
-export type PageTab = "downloader" | "queue" | "library" | "settings";
+export type PageTab = "downloader" | "queue" | "library" | "cloud" | "denuvo" | "settings";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled" | "paused";
 
