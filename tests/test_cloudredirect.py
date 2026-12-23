@@ -158,6 +158,50 @@ class CloudRedirectBackendTest(unittest.TestCase):
         self.assertEqual(st["slsDisableCloud"], "yes")
         self.assertEqual(res["slsConfigPath"], str(self.sls_cfg))
 
+    def test_upgrade_syncs_installed_so_and_refreshes_namespace(self):
+        main._cr_enable()
+        dst = self.home / ".local/share/CloudRedirect/cloud_redirect.so"
+        dst.write_bytes(b"old-so")
+        info = main._cr_sync_installed_so_if_enabled()
+        self.assertTrue(info["updated"])
+        self.assertEqual(dst.read_bytes(), self.fake_so.read_bytes())
+        info2 = main._cr_sync_installed_so_if_enabled()
+        self.assertFalse(info2["updated"])
+        # 刷新名单会写入当前非拥有列表
+        (self._config_dir() / "namespace_apps.txt").write_text("# stale\n", encoding="utf-8")
+        ns = main._cr_refresh_namespace_after_change()
+        self.assertEqual(ns["namespaceCount"], 2)
+        self.assertIn("813230", (self._config_dir() / "namespace_apps.txt")
+                      .read_text(encoding="utf-8"))
+        main._cr_disable()
+        self.assertIsNone(main._cr_sync_installed_so_if_enabled())
+
+    def test_steam_owned_state_any_depot_overlap(self):
+        self.assertFalse(main._steam_owned_state(
+            {"100"}, {"100": "1", "200": "2"}, cloud_enabled=False))
+        self.assertFalse(main._steam_owned_state(
+            {"100"}, {"100": "1", "200": "2"}, cloud_enabled=True))
+        self.assertTrue(main._steam_owned_state(
+            {"100"}, {"300": "3"}, cloud_enabled=False))
+        self.assertTrue(main._steam_owned_state(
+            set(), {"300": "3"}, cloud_enabled=False))
+        self.assertTrue(main._steam_owned_state(
+            set(), {}, cloud_enabled=True))
+        self.assertFalse(main._steam_owned_state(
+            set(), {}, cloud_enabled=False))
+
+    def test_enable_validates_sls_before_writing_files(self):
+        missing = self.root / "missing-sls" / "config.yaml"
+        with mock.patch.object(main, "_cr_sls_config_path",
+                               return_value=str(missing)):
+            with self.assertRaises(ValueError) as ctx:
+                main._cr_enable()
+        self.assertIn("config.yaml", str(ctx.exception))
+        self.assertFalse((self._config_dir() / "config.json").exists())
+        self.assertFalse((self._config_dir() / "webdav_credentials.json").exists())
+        self.assertFalse((self._config_dir() / "namespace_apps.txt").exists())
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), self.orig_env)
+
     def test_enable_without_webdav_url_fails_cleanly(self):
         with mock.patch.object(main, "_cloud_conf", return_value={}):
             with self.assertRaises(ValueError) as ctx:

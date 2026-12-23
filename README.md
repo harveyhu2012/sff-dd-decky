@@ -9,7 +9,7 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
 
 **一句话说明**：在 Steam 大屏里装一个插件，搜游戏 → 点封面 → 插件自己把游戏文件下好并写进 Steam 库 → 重启 Steam 就能看到。安装、暂停续传、固定版本、DLC、脱壳、云存档、D 加密凭证都在插件里管理。
 
-## 能做什么（当前版本 0.1.56）
+## 能做什么（当前版本 0.1.58）
 
 - **获取游戏**：游戏名 / AppID 搜索（中文可搜，走 sff_dd 的 storesearch，限速敏感）→ 一键安装
   （AppInfo → manifest → chunk 下载 → AES 解密 → 组装 → ACF/SLS/库登记五步落盘）。
@@ -31,7 +31,8 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
     `droiddeck-env` 的 `LD_PRELOAD` 注入和 SLSsteam `DisableCloud: no`；启用/停用都需要**完全退出并重启 Steam 会话**。
   - 接管名单只包含「已安装且非 Steam 真拥有」的游戏（按 SLSsteam `ManifestIds` 版本锁 + `localconfig.vdf` 云开关判定）；
     插件启用时 `namespace_apps.txt` 为权威名单（CloudRedirect 不再合并 SLS `AdditionalApps`，名单变化时重建集合），
-    接管后的存档状态以 Steam 客户端云图标为准。
+    接管后的存档状态以 Steam 客户端云图标为准。插件启动时（已启用状态下）会同步安装新版 `cloud_redirect.so`
+    并刷新名单，安装/卸载游戏完成后也会自动刷新。
   - 远端布局为 `<WebDAV 根>/CloudRedirect/<key_prefix>/<账号>/<AppID>/`（`state.cloudredirect`、`cn.cloudredirect`、`blobs/`）。
   - 新 App 首次接管采用按需上传：启动并退出一次游戏后，Steam AutoCloud 扫描本地存档并上传生成远端 state。
   - 当前仅接管云存档，不启用时长/成就同步；注入顺序必须把 `cloud_redirect.so` 放在 `LD_PRELOAD` 最前面

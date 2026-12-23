@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -1679,6 +1680,86 @@ def _cr_refresh_namespace_if_enabled():
     return _cr_write_namespace_file()
 
 
+def _cr_refresh_namespace_after_change():
+    """安装/卸载后刷新接管名单；未启用或失败时只记日志，不影响主流程。"""
+    try:
+        info = _cr_refresh_namespace_if_enabled()
+        if info:
+            decky.logger.info("[CloudRedirect] 已刷新接管名单：%s 个 AppID",
+                              info.get("namespaceCount", 0))
+        return info
+    except Exception as exc:
+        decky.logger.info("[CloudRedirect] 刷新接管名单失败：%s", exc)
+        return None
+
+
+def _cr_config_files():
+    return ("config.json", "webdav_credentials.json", "namespace_apps.txt")
+
+
+def _cr_remove_config_files():
+    """删除插件写入的 CloudRedirect 配置/凭据/名单；返回错误列表（忽略不存在）。"""
+    config_dir = _cr_config_dir()
+    errors = []
+    for name in _cr_config_files():
+        try:
+            os.unlink(os.path.join(config_dir, name))
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            errors.append("删除 {} 失败：{}".format(name, exc))
+    return errors
+
+
+def _cr_so_digest(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _cr_is_enabled_hint():
+    """不依赖当前进程环境判断 CloudRedirect 是否处于启用态。"""
+    if bool(_cr_load_state().get("enabled")):
+        return True
+    if os.path.isfile(os.path.join(_cr_config_dir(), "config.json")):
+        return True
+    try:
+        return "cloud_redirect" in _cr_read_env_preload()
+    except Exception:
+        return False
+
+
+def _cr_sync_installed_so_if_enabled():
+    """升级插件后同步已安装的 cloud_redirect.so（CloudRedirect 已启用时）。
+
+    实际注入的是 ``~/.local/share/CloudRedirect/cloud_redirect.so``，它不会随
+    插件目录升级自动更新；这里按内容比较后覆盖，避免旧 .so 继续生效。
+    """
+    if not _cr_is_enabled_hint():
+        return None
+    src = _cr_plugin_so()
+    if not os.path.isfile(src):
+        raise RuntimeError("插件包缺少 third_party/cloud_redirect/cloud_redirect.so"
+                           "（请重新安装完整插件 zip）")
+    dst = _cr_installed_so()
+    if os.path.isfile(dst):
+        try:
+            if (os.path.getsize(src) == os.path.getsize(dst)
+                    and _cr_so_digest(src) == _cr_so_digest(dst)):
+                return {"soPath": dst, "soSize": os.path.getsize(dst),
+                        "updated": False}
+        except OSError:
+            pass
+    info = _cr_install_so()
+    info["updated"] = True
+    return info
+
+
 def _cr_write_cloudredirect_files():
     """写 CloudRedirect config.json / webdav_credentials.json / namespace_apps.txt。"""
     conf = _cloud_conf()
@@ -1693,6 +1774,9 @@ def _cr_write_cloudredirect_files():
         os.chmod(config_dir, 0o700)
     except OSError:
         pass
+    # 先写名单/凭据，config.json 最后写：它是「已配置」标记，失败时不留下
+    # 半启用状态（_cr_refresh_namespace_if_enabled / 页面都看 config.json）。
+    ns_info = _cr_write_namespace_file()
     creds = {
         "url": url,
         "username": str(conf.get("username") or ""),
@@ -1716,7 +1800,6 @@ def _cr_write_cloudredirect_files():
     cfg_path = os.path.join(config_dir, "config.json")
     _cr_atomic_write(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=1),
                      0o600)
-    ns_info = _cr_write_namespace_file()
     return {"configDir": config_dir, "configPath": cfg_path,
             "credentialsPath": creds_path,
             "namespacePath": ns_info["namespacePath"],
@@ -1745,12 +1828,19 @@ def _cr_enable():
     """启用方案 B：安装 .so + 写配置/凭据/名单 + SLS DisableCloud=no + LD_PRELOAD。"""
     with _CR_LOCK:
         state = _cr_load_state()
-        so_info = _cr_install_so()
-        files_info = _cr_write_cloudredirect_files()
+        was_enabled = bool(state.get("enabled"))
+        # 先校验 SLS 配置路径，避免校验失败时留下 config.json/凭据/名单。
         sls_path = _cr_sls_config_path()
         if not sls_path or not os.path.isfile(sls_path):
             raise ValueError("找不到 SLSsteam config.yaml：{}".format(
                 sls_path or "(未知路径)"))
+        so_info = _cr_install_so()
+        try:
+            files_info = _cr_write_cloudredirect_files()
+        except Exception:
+            if not was_enabled:
+                _cr_remove_config_files()
+            raise
         rt_dir = decky.DECKY_PLUGIN_RUNTIME_DIR
         os.makedirs(rt_dir, exist_ok=True)
         backup = os.path.join(rt_dir, "cloudredirect_sls_config.bak")
@@ -1778,6 +1868,8 @@ def _cr_enable():
                     _cr_env_update(False)
                 except Exception:
                     pass
+            if not was_enabled:
+                _cr_remove_config_files()
             raise
         state["enabled"] = True
         state["enabledAt"] = int(time.time())
@@ -1802,15 +1894,7 @@ def _cr_disable():
                 _cr_set_sls_disable_line(sls_path, prev)
             except Exception as exc:
                 errors.append("恢复 SLS 配置失败：{}".format(exc))
-        config_dir = _cr_config_dir()
-        for name in ("config.json", "webdav_credentials.json",
-                     "namespace_apps.txt"):
-            try:
-                os.unlink(os.path.join(config_dir, name))
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                errors.append("删除 {} 失败：{}".format(name, exc))
+        errors.extend(_cr_remove_config_files())
         state["enabled"] = False
         state.pop("slsDisableLine", None)
         state["disabledAt"] = int(time.time())
@@ -2049,11 +2133,12 @@ def _acf_depots_for(steam_root, appids):
 
 
 def _steam_owned_state(pinned_depots, app_depots, cloud_enabled=False):
-    """判断游戏是否 Steam 真拥有/应跳过 CloudRedirect 接管。
+    """判断游戏是否 Steam 真拥有/应跳过 CloudRedirect 接管（D 授权复用）。
 
-    1. ACF depot 命中 SLSsteam ManifestIds（插件装的“假装拥有”）→ False；
-    2. localconfig.vdf 云开关为 1 → True；
-    3. 其余（无 depots/无云开关）→ True，默认不接管。
+    口径（已确认）：ACF 的 depot **任意一个**命中 SLSsteam ManifestIds，即视为
+    sff_dd 安装的「假装拥有」→ False（与 library.pinned 展示用的「全部 depot
+    都锁定」不同，拥有判定按任意命中）；真拥有但云开关关闭仍不接管；
+    没有 depot 信息且未开云 → 不接管。
     """
     depot_ids = set(str(d) for d in (app_depots or {}).keys())
     pinned = set(str(d) for d in (pinned_depots or ()))
@@ -2061,8 +2146,6 @@ def _steam_owned_state(pinned_depots, app_depots, cloud_enabled=False):
         return False
     if not depot_ids:
         return bool(cloud_enabled)
-    if cloud_enabled:
-        return True
     return True
 
 
@@ -2378,6 +2461,7 @@ def _run_install_job(job, appid):
     lines = (report.describe()
              if report is not None and hasattr(report, "describe") else [])
     lines = list(lines) + dlc_lines
+    _cr_refresh_namespace_after_change()
     # 保持真实下载字节收尾——之前 set_progress(1, 1) 会把显示伪装成 1B/1B
     job.finish_ok("\n".join(lines) if lines else "安装完成")
 
@@ -2400,6 +2484,7 @@ def _run_uninstall_job(job, appid, deep):
         job.set_phase("== 卸载 {} ==".format(appid))
         report = uninstaller.uninstall(appid, dry_run=False)
         job.finish_ok(report.describe())
+    _cr_refresh_namespace_after_change()
 
 
 def _run_search(query, lang="schinese"):
@@ -2514,7 +2599,7 @@ def _ticket_is_owned(appid, steam_root=None, sls_dir=None):
 
 
 def _ticket_installed_names_cached():
-    """watchdog 用的已装游戏名缓存（60 秒 TTL，避免每轮都扫描全库）。"""
+    """退出事件监听用的已装游戏名缓存（60 秒 TTL，过滤 Steam 真拥有游戏）。"""
     global _TICKET_INSTALLED_NAMES, _TICKET_INSTALLED_AT
     now = time.time()
     if _TICKET_INSTALLED_NAMES and (now - _TICKET_INSTALLED_AT) < _TICKET_INSTALLED_TTL:
@@ -3139,6 +3224,18 @@ class Plugin:
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
             decky.logger.info("SFF Deck backend started（引擎已加载）")
+        # 升级后同步 CloudRedirect 已安装 .so（仅启用时），并刷新接管名单
+        try:
+            so_sync = _cr_sync_installed_so_if_enabled()
+            if so_sync and so_sync.get("updated"):
+                decky.logger.info("[CloudRedirect] 已同步安装新版 cloud_redirect.so：%s",
+                                  so_sync.get("soPath"))
+            ns_info = _cr_refresh_namespace_if_enabled()
+            if ns_info:
+                decky.logger.info("[CloudRedirect] 启动刷新接管名单：%s 个 AppID",
+                                  ns_info.get("namespaceCount", 0))
+        except Exception:
+            decky.logger.exception("startup cloudredirect sync failed")
         # D加密授权：自动模式默认关闭；开启后启动兜底同步 + 监听游戏退出事件
         try:
             if _ensure_engine() and ticket_store is not None:

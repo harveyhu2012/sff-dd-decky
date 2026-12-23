@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - ci/build-cr
       - master
     paths:
       - 'cloudredirect/**'
