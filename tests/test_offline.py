@@ -31,8 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sff_dd import (acf_gen, appinfo, cdn, chunk_dl, deep_clean,  # noqa: E402
                     depotkeys, installer, libraries, library, lua_parse,
                     manifest, manifest_ids, manifest_sources, pipeline,
-                    sls_config, storesearch, uninstaller, verify, vdf,
-                    vdf_keys, workcache)
+                    sls_config, stats_schema, storesearch, uninstaller,
+                    verify, vdf, vdf_keys, workcache)
 
 # UI 主题是纯函数部分（fit_scale）才会被测到；没有 tkinter 时跳过
 try:
@@ -626,6 +626,86 @@ class SlsConfigTest(unittest.TestCase):
             self.assertTrue(sls_config.remove_manifest_ids(sls, ["646574"]))
             self.assertNotIn("ManifestIds", path.read_text(encoding="utf-8"))
 
+    def test_add_app_tokens_and_idempotent(self):
+        """默认模板里 AppTokens: 是空块；写入后回读校验且幂等。"""
+        text = (
+            "Plugins: yes\n\nAppTokens:\n\n#Legacy CD keys\nCDKeys:\n\n"
+            "ManifestIds:\n  646571: 111\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sls, path = self._setup(td, text)
+            changed, written = sls_config.add_app_tokens(
+                sls, {"2786680": "16612582771884404058"})
+            self.assertTrue(changed)
+            self.assertEqual(written, ["2786680"])
+            self.assertEqual(
+                sls_config.list_app_tokens(sls),
+                {"2786680": "16612582771884404058"})
+            # 不破坏其他块
+            self.assertEqual(sls_config.list_manifest_ids(sls),
+                             {"646571": "111"})
+            self.assertIn("#Legacy CD keys", path.read_text(encoding="utf-8"))
+            changed2, written2 = sls_config.add_app_tokens(
+                sls, {"2786680": "16612582771884404058"})
+            self.assertFalse(changed2)
+            self.assertEqual(written2, [])
+
+    def test_app_tokens_update_and_remove(self):
+        text = "AppTokens:\n  2786680: 111\n  2786681: 222\n"
+        with tempfile.TemporaryDirectory() as td:
+            sls, path = self._setup(td, text)
+            changed, written = sls_config.add_app_tokens(
+                sls, {"2786680": "333", "2786682": "444"})
+            self.assertTrue(changed)
+            self.assertEqual(set(written), {"2786680", "2786682"})
+            self.assertEqual(sls_config.list_app_tokens(sls), {
+                "2786680": "333", "2786681": "222", "2786682": "444"})
+            self.assertTrue(sls_config.remove_app_tokens(sls, ["2786680"]))
+            self.assertEqual(sls_config.list_app_tokens(sls), {
+                "2786681": "222", "2786682": "444"})
+            self.assertTrue(sls_config.remove_app_tokens(
+                sls, ["2786681", "2786682"]))
+            self.assertEqual(sls_config.list_app_tokens(sls), {})
+            self.assertNotIn("AppTokens", path.read_text(encoding="utf-8"))
+
+    def test_add_app_tokens_when_header_missing(self):
+        text = "Plugins: yes\n"
+        with tempfile.TemporaryDirectory() as td:
+            sls, _path = self._setup(td, text)
+            changed, written = sls_config.add_app_tokens(
+                sls, {"2786680": "16612582771884404058"})
+            self.assertTrue(changed)
+            self.assertEqual(written, ["2786680"])
+            self.assertEqual(sls_config.list_app_tokens(sls),
+                             {"2786680": "16612582771884404058"})
+
+
+class StatsSchemaTest(unittest.TestCase):
+    def test_build_minimal_schema_bytes(self):
+        """与设备上实测可用的二进制 KV schema 逐字节一致。"""
+        got = stats_schema.build_minimal_schema(
+            "2786680", "Ladies School Prince")
+        self.assertEqual(
+            got.hex(),
+            "00323738363638300000737461747300080276657273696f6e0005000000"
+            "0167616d656e616d65004c6164696573205363686f6f6c205072696e6365"
+            "000808")
+
+    def test_ensure_minimal_schema_creates_and_keeps_existing(self):
+        with tempfile.TemporaryDirectory() as td:
+            steam = Path(td) / "Steam"
+            info = stats_schema.ensure_minimal_schema(steam, "2786680", "Game")
+            path = steam / "appcache" / "stats" / \
+                "UserGameStatsSchema_2786680.bin"
+            self.assertTrue(info["created"])
+            self.assertEqual(info["path"], str(path))
+            self.assertTrue(path.is_file())
+            # 已存在（真实 schema）时绝不覆盖
+            path.write_bytes(b"REAL-SCHEMA")
+            info2 = stats_schema.ensure_minimal_schema(steam, "2786680", "Game")
+            self.assertFalse(info2["created"])
+            self.assertEqual(path.read_bytes(), b"REAL-SCHEMA")
+
 
 class InstallerTest(unittest.TestCase):
     GID = "4460541452647837941"
@@ -785,6 +865,40 @@ class InstallerTest(unittest.TestCase):
             ok, errors = acf_gen.validate_acf(
                 acf, "1794680", report.plan.depots, {"228983": "228980"})
             self.assertTrue(ok, errors)
+
+    def test_apply_writes_app_tokens_and_minimal_stats_schema(self):
+        """public_only 安装：tokens 写 SLS AppTokens，缺 schema 时补最小 schema。"""
+        with tempfile.TemporaryDirectory() as td:
+            root, steam, sls, stage, out = self._build(td)
+            meta = json.loads((stage / "depots.json").read_text(encoding="utf-8"))
+            meta["tokens"] = {"1794680": "16612582771884404058"}
+            meta["needs_stats_schema"] = True
+            (stage / "depots.json").write_text(
+                json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            # 默认模板里的空 AppTokens 块
+            cfg = sls / "config.yaml"
+            cfg.write_text(cfg.read_text(encoding="utf-8") + "\nAppTokens:\n",
+                           encoding="utf-8")
+            report = self._install(root, stage, out, dry_run=False)
+            self.assertEqual(report.app_tokens_written, ["1794680"])
+            self.assertEqual(sls_config.list_app_tokens(sls),
+                             {"1794680": "16612582771884404058"})
+            schema = (steam / "appcache" / "stats"
+                      / "UserGameStatsSchema_1794680.bin")
+            self.assertTrue(schema.is_file())
+            self.assertEqual(report.stats_schema_path, str(schema))
+            self.assertIn(b"stats", schema.read_bytes())
+
+    def test_normal_game_does_not_create_stats_schema(self):
+        """普通游戏（needs_stats_schema=False）不写空 schema，避免影响成就。"""
+        with tempfile.TemporaryDirectory() as td:
+            root, steam, sls, stage, out = self._build(td)
+            report = self._install(root, stage, out, dry_run=False)
+            self.assertIsNone(report.stats_schema_path)
+            self.assertFalse((steam / "appcache" / "stats").exists())
+            self.assertEqual(sls_config.list_app_tokens(sls), {})
+            self.assertNotIn("AppTokens", (sls / "config.yaml").read_text(
+                encoding="utf-8"))
 
     def test_non_empty_target_requires_force(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1000,8 +1114,9 @@ class DeepCleanTest(unittest.TestCase):
         sls.mkdir()
         (sls / "config.yaml").write_text(
             "AppIds:\n- 228980\n\nPlugins: yes\nAdditionalApps:\n\n"
+            "AppTokens:\n  {}: 111\n  {}: 222\n\n"
             "ManifestIds:\n  {}: {}\n".format(
-                self.DEPOT64, self.GID64),
+                self.APPID, self.OTHER, self.DEPOT64, self.GID64),
             encoding="utf-8")
 
         vdf.save(
@@ -1068,6 +1183,9 @@ class DeepCleanTest(unittest.TestCase):
             self.assertFalse((work / self.APPID).exists())
 
             self.assertNotIn(self.DEPOT64, sls_config.list_manifest_ids(sls))
+            # AppTokens 只移除本 appid，其他游戏保留
+            self.assertEqual(sls_config.list_app_tokens(sls),
+                             {self.OTHER: "222"})
             self.assertEqual(libraries.find_app_libraries(
                 libraries.list_libraries(steam), self.APPID), [])
 
@@ -1897,7 +2015,8 @@ class LuaOnlyDepotPlanTest(unittest.TestCase):
         """AppInfo depots=null + lua 的 depot+gid -> 能生成计划并写 manifest。"""
         with tempfile.TemporaryDirectory() as td:
             plan, stage = self._prepare(
-                {"keys": {self.DEPOT: self.KEY}, "gids": {self.DEPOT: self.GID}}, td)
+                {"keys": {self.DEPOT: self.KEY}, "gids": {self.DEPOT: self.GID},
+                 "tokens": {self.APPID: "16612582771884404058"}}, td)
             self.assertEqual(set(plan["depots"]), {self.DEPOT})
             info = plan["depots"][self.DEPOT]
             self.assertEqual(info["gid"], self.GID)
@@ -1907,6 +2026,14 @@ class LuaOnlyDepotPlanTest(unittest.TestCase):
             self.assertTrue((stage / fname).is_file())
             # config=null -> installdir 回退到净化的 common.name
             self.assertEqual(plan["installdir"], "Diag")
+            # tokens / needs_stats_schema 透传到 depots.json（installer 读）
+            self.assertEqual(plan["tokens"],
+                             {self.APPID: "16612582771884404058"})
+            self.assertTrue(plan["needs_stats_schema"])
+            meta = json.loads((stage / "depots.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["tokens"],
+                             {self.APPID: "16612582771884404058"})
+            self.assertTrue(meta["needs_stats_schema"])
 
     def test_public_only_appinfo_without_lua_still_raises(self):
         """没有 lua 兜底时保持原报错。"""

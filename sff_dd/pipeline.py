@@ -83,8 +83,11 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
     """查询 AppInfo、规划 depot、下载 manifest、写 depots.json。
 
     :param lua_overrides: 可选，来自 lua 脚本的覆盖：
-        ``{"keys": {depot_id: key}, "gids": {depot_id: gid}}``。
+        ``{"keys": {depot_id: key}, "gids": {depot_id: gid},
+        "tokens": {appid: access_token}}``。
         * ``keys`` 覆盖内置 key 池（新游缺 key 靠它）；
+        * ``tokens`` 会写入 ``depots.json``，安装时落到 SLS 的
+          ``AppTokens``（``public_only`` 游戏取完整启动配置用）；
         * ``gids`` 对 AppInfo 规划里已有的 depot 覆盖 gid（固定版本）。
         * **0.1.35 起**：AppInfo 的 ``depots`` 为空（Valve 只给 ``public_only``，
           如 2786680）时，用 ``gids`` 的 depot_id/gid **构造** depot 计划兜底
@@ -111,6 +114,9 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
                      for k, v in (overrides.get("keys") or {}).items() if v}
     override_gids = {str(k): str(v)
                      for k, v in (overrides.get("gids") or {}).items() if v}
+    override_tokens = {str(k): str(v)
+                       for k, v in (overrides.get("tokens") or {}).items()
+                       if str(k).isdigit() and str(v).isdigit()}
 
     _emit(progress, "查询 AppInfo：{}".format(appid))
     app = appinfo.fetch_info(appid)
@@ -129,7 +135,9 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
     # 0.1.35：AppInfo 只有 public_only（depots 为空）时，允许用 lua 的 gid 兜底
     # 构造 depot 计划（社区 lua 的 addappid(depot,key) + setManifestid(depot,gid)）。
     # 光有 key 定不了版本，所以只有 override_gids 非空才兜底。
+    needs_stats_schema = bool(app.get("public_only"))
     if not depots and override_gids:
+        needs_stats_schema = True
         for depot_id, gid in override_gids.items():
             depots[depot_id] = {
                 "gid": gid,
@@ -203,6 +211,11 @@ def prepare_stage(appid, stage_dir, progress=None, steam_root=None,
             len(data), source, info["size_on_disk"],
             "有" if info["key"] else "缺失"))
 
+    plan["tokens"] = override_tokens
+    plan["needs_stats_schema"] = needs_stats_schema
+    if needs_stats_schema:
+        _emit(progress, "[stats] AppInfo 公开信息不完整（public_only），"
+                        "安装时补齐最小 stats schema")
     _dedup_contained_depots(plan, stage_dir, progress)
     write_depots_json(plan, stage_dir)
     return plan
@@ -283,6 +296,8 @@ def write_depots_json(plan, stage_dir):
         "buildid": plan["buildid"],
         "depots": plan["depots"],
         "shared": plan["shared"],
+        "tokens": plan.get("tokens") or {},
+        "needs_stats_schema": bool(plan.get("needs_stats_schema")),
     }
     path = Path(stage_dir) / "depots.json"
     path.write_text(json.dumps(meta, indent=2, ensure_ascii=False),
@@ -573,12 +588,13 @@ def main(argv=None):
         parsed = lua_parse.parse_lua(
             lua_path.read_text(encoding="utf-8", errors="ignore"),
             filename=lua_path.name)
-        lua_overrides = {"keys": parsed["keys"], "gids": parsed["gids"]}
+        lua_overrides = {"keys": parsed["keys"], "gids": parsed["gids"],
+                         "tokens": parsed.get("tokens") or {}}
         if not appid:
             appid = parsed.get("appid") or ""
-        print("[lua] {}：depot key {} 个，固定 gid {} 个，主 appid {}".format(
+        print("[lua] {}：depot key {} 个，固定 gid {} 个，token {} 个，主 appid {}".format(
             lua_path.name, len(parsed["keys"]), len(parsed["gids"]),
-            appid or "未识别"), flush=True)
+            len(parsed.get("tokens") or {}), appid or "未识别"), flush=True)
     if not appid:
         parser.error("需要 --appid（或在 --lua 文件里能识别出 appid）")
 

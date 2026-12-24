@@ -220,6 +220,49 @@ class CloudRedirectBackendTest(unittest.TestCase):
                                   return_value={"100": True, "200": False, "300": True}):
             self.assertEqual(main._cr_namespace_appids(), ["200"])
 
+    def test_namespace_appids_requires_engine(self):
+        """引擎未加载时必须报错而不是把接管名单写成空（0.1.59 启动顺序坑）。"""
+        with mock.patch.object(main, "sff_library", None), \
+                mock.patch.object(main, "_ensure_engine", return_value=False):
+            with self.assertRaises(RuntimeError):
+                main._cr_namespace_appids()
+
+    def test_main_loads_engine_before_refreshing_namespace(self):
+        calls = []
+        fake_lib = types.SimpleNamespace(
+            list_installed=lambda root_dir, sls_dir: [{"appid": "2786680"}])
+
+        def fake_ensure():
+            calls.append("ensure_engine")
+            main.sff_library = fake_lib
+            return True
+
+        def fake_refresh():
+            calls.append("refresh_namespace")
+            self.assertIsNotNone(main.sff_library)
+            return {"namespaceCount": 1}
+
+        old_lib = main.sff_library
+        try:
+            with mock.patch.object(main, "_ensure_engine", side_effect=fake_ensure), \
+                    mock.patch.object(main, "_cr_refresh_namespace_if_enabled",
+                                      side_effect=fake_refresh), \
+                    mock.patch.object(main, "_cr_sync_installed_so_if_enabled",
+                                      return_value=None), \
+                    mock.patch.object(main, "_work_dir",
+                                      return_value=str(self.runtime / "work")), \
+                    mock.patch.object(main.job_manager.job_manager,
+                                      "set_persist_dir"), \
+                    mock.patch.object(main.job_manager.job_manager,
+                                      "load_interrupted", return_value=[]), \
+                    mock.patch.object(main.job_manager.job_manager,
+                                      "restore_paused", return_value=0), \
+                    mock.patch.object(main, "ticket_store", None):
+                asyncio.run(main.Plugin()._main())
+        finally:
+            main.sff_library = old_lib
+        self.assertEqual(calls[:2], ["ensure_engine", "refresh_namespace"])
+
     def test_refresh_namespace_only_when_b_config_exists(self):
         self.assertIsNone(main._cr_refresh_namespace_if_enabled())
         main._cr_enable()

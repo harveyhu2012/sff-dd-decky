@@ -6,7 +6,7 @@
     addappid(appid)                            -- 裸 id（游戏本体 / 无 depot 的 DLC）
     addappid(depot_id, 1, "<64位hex key>")     -- depot key（新游缺 key 时靠它）
     setManifestid(depot_id, "<gid>" [, size])  -- 固定 manifest 版本（注释掉 = 不固定）
-    addtoken(appid, "<十进制token>")            -- access token（解析但暂不使用）
+    addtoken(appid, "<十进制token>")            -- access token（写入 SLS AppTokens）
 
 SLSsteam 的 Lua 环境里没有这些全局函数（见 docs/决策记录.md「不生成
 SteamTools 语法的 Lua」），所以这些文件不能交给 SLS 执行，只能当数据源：

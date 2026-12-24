@@ -39,7 +39,8 @@ import job_manager
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR = os.path.join(_PLUGIN_DIR, "sff_dd")
 _ENGINE_EXPECTED = ("register", "lua_parse", "lua_sources", "manifest_sources",
-                    "verify", "steamstub", "ticket_auth", "ticket_store")  # 新版引擎必须含的模块（升级完整性检查）
+                    "verify", "steamstub", "ticket_auth", "ticket_store",
+                    "stats_schema")  # 新版引擎必须含的模块（升级完整性检查）
 _ENGINE_ERROR = ""                # 惰性加载的错误信息（空 = 未尝试或成功）
 _engine_loaded = False
 
@@ -290,7 +291,7 @@ def _userkeys_path():
 
 
 def _empty_userkeys():
-    return {"keys": {}, "pins": {}, "dlcs": {}, "sources": {}}
+    return {"keys": {}, "pins": {}, "dlcs": {}, "sources": {}, "tokens": {}}
 
 
 def load_userkeys(path=None):
@@ -298,8 +299,10 @@ def load_userkeys(path=None):
 
     结构：``{"keys": {depot_id: key}, "pins": {appid: {depot_id: gid}},
     "dlcs": {parent_appid: [dlc_appid, ...]}, "sources": {appid: {"dir" /
-    "zip": ...}}}``。``sources`` 只记 lua 原件所在位置（同目录 / zip），
-    不存任何 manifest 字节；元件没了就忽略。
+    "zip": ...}}, "tokens": {appid: access_token}}``。``sources`` 只记
+    lua 原件所在位置（同目录 / zip），不存任何 manifest 字节；元件没了
+    就忽略。``tokens`` 来自 lua 的 ``addtoken``，安装时写入 SLS
+    ``config.yaml`` 的 ``AppTokens``。
     """
     path = path or _userkeys_path()
     try:
@@ -313,6 +316,7 @@ def load_userkeys(path=None):
     pins = data.get("pins") if isinstance(data.get("pins"), dict) else {}
     dlcs = data.get("dlcs") if isinstance(data.get("dlcs"), dict) else {}
     sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
     return {"keys": {str(k): str(v) for k, v in keys.items() if v},
             "pins": {str(a): {str(d): str(g) for d, g in (m or {}).items() if g}
                      for a, m in pins.items() if isinstance(m, dict)},
@@ -321,7 +325,9 @@ def load_userkeys(path=None):
             "sources": {str(a): {str(k): str(v)
                                  for k, v in (src or {}).items() if v}
                         for a, src in sources.items()
-                        if isinstance(src, dict)}}
+                        if isinstance(src, dict)},
+            "tokens": {str(a): str(t) for a, t in tokens.items()
+                       if str(a).isdigit() and str(t).isdigit()}}
 
 
 def save_userkeys(data, path=None):
@@ -339,14 +345,15 @@ def save_userkeys(data, path=None):
 
 
 def merge_user_keys(keys, appid="", gids=None, path=None,
-                    pins_map=None, dlcs=None, sources=None):
+                    pins_map=None, dlcs=None, sources=None, tokens=None):
     """把 lua 解析结果合并进用户 key 库。
 
     返回 ``(新增 key 数, 更新 key 数, 保存成功)``；``gids`` 非空时同时
     写 ``pins[appid]``（该 appid 的固定版本覆盖）；``pins_map`` 可一次写
     多个 appid 的 pins（DLC）；``dlcs`` 非 None 时写 ``dlcs[appid]``；
     ``sources`` 是 ``{appid: {"dir"/"zip": ...}}``（lua 原件位置，供本次
-    安装找配套 manifest 用；不存 manifest 字节）。
+    安装找配套 manifest 用；不存 manifest 字节）；``tokens`` 是
+    ``{appid: access_token}``（lua 的 ``addtoken``），合并进 ``tokens``。
     """
     data = load_userkeys(path)
     old = data["keys"]
@@ -378,18 +385,27 @@ def merge_user_keys(keys, appid="", gids=None, path=None,
         if isinstance(src, dict) and src:
             data["sources"][str(app_id)] = {
                 str(k): str(v) for k, v in src.items() if v}
+    for app_id, token in (tokens or {}).items():
+        app_id = str(app_id)
+        token = str(token or "").strip()
+        if app_id.isdigit() and token.isdigit():
+            data["tokens"][app_id] = token
     saved = save_userkeys(data, path)
     return added, updated, saved
 
 
 def lua_overrides_for(appid):
-    """该 appid 安装时传给引擎的 lua 覆盖：``{"keys": {...}, "gids": {...}}``。"""
+    """该 appid 安装时传给引擎的 lua 覆盖：``{"keys", "gids", "tokens"}``。"""
     data = load_userkeys()
     keys = data.get("keys") or {}
     gids = (data.get("pins") or {}).get(str(appid)) or {}
-    if not keys and not gids:
+    token = (data.get("tokens") or {}).get(str(appid)) or ""
+    if not keys and not gids and not token:
         return None
-    return {"keys": keys, "gids": gids}
+    out = {"keys": keys, "gids": gids}
+    if token:
+        out["tokens"] = {str(appid): str(token)}
+    return out
 
 
 def classify_lua(parsed, target):
@@ -1643,6 +1659,8 @@ def _cr_namespace_appids():
         steam_root, sls_dir = None, ""
     if not steam_root:
         return []
+    if sff_library is None and not _ensure_engine():
+        raise RuntimeError("sff_dd 引擎未加载：无法计算 CloudRedirect 接管名单")
     installed = []
     try:
         if sff_library is not None:
@@ -2313,14 +2331,19 @@ def _run_install_job(job, appid):
         gap = _appinfo_lua_gap(appid)
     except Exception:
         gap = ""
-    need_lua = ((gap == "depots" and not ((overrides or {}).get("gids") or {}))
+    # 0.1.59：public_only 游戏即使已有 gid，缺 AppTokens 时也再取一次 lua 补 token
+    need_token = (gap == "depots" and not
+                  (((overrides or {}).get("tokens") or {}).get(str(appid))))
+    need_lua = ((gap == "depots"
+                 and (not ((overrides or {}).get("gids") or {}) or need_token))
                 or gap == "keys")
     if need_lua:
         try:
             got = lua_sources.fetch_lua(appid, require_gid=(gap == "depots"))
             if got:
+                got_tokens = got.get("tokens") or {}
                 _added, _updated, _saved = merge_user_keys(
-                    got["keys"], appid, got["gids"])
+                    got["keys"], appid, got["gids"], tokens=got_tokens)
                 if got.get("gids"):
                     job.log("[lua] 自动获取 lua（来源 {}）：depot {} / gid {}".format(
                         got["source"], ", ".join(sorted(got["gids"])),
@@ -2328,10 +2351,13 @@ def _run_install_job(job, appid):
                 else:
                     job.log("[lua] 自动获取 lua（来源 {}）：depot {}（补 key）".format(
                         got["source"], ", ".join(sorted(got.get("keys") or {}))))
+                if got_tokens:
+                    job.log("[lua] 自动获取 lua 的 AppTokens：{}".format(
+                        ", ".join(sorted(got_tokens))))
                 decky.logger.info(
-                    "[安装 %s] 自动 lua：source=%s keys=%d gids=%s saved=%s",
+                    "[安装 %s] 自动 lua：source=%s keys=%d gids=%s tokens=%d saved=%s",
                     appid, got["source"], len(got.get("keys") or {}),
-                    got["gids"], _saved)
+                    got["gids"], len(got_tokens), _saved)
                 overrides = lua_overrides_for(appid)
             else:
                 job.log("[lua] 需要 lua 兜底（AppInfo 缺 depots 或缺 depot key），"
@@ -3220,7 +3246,9 @@ class Plugin:
         if restored:
             decky.logger.info(
                 "已把 %d 个上次未完成的任务恢复为「已暂停」（队列页可继续）", restored)
-        if _ENGINE_ERROR:
+        # 必须先触发引擎惰性加载，下面 CloudRedirect 刷新接管名单需要
+        # sff_library 扫已装库；否则会在启动瞬间把 namespace_apps.txt 写成空名单
+        if not _ensure_engine():
             decky.logger.error("sff_dd 引擎加载失败：%s", _ENGINE_ERROR)
         else:
             decky.logger.info("SFF Deck backend started（引擎已加载）")
@@ -3461,16 +3489,37 @@ class Plugin:
                 sources_map[str(target)] = source_info
                 for dlc_id in dlc_ids:
                     sources_map[str(dlc_id)] = source_info
+            tokens_map = {str(k): str(v)
+                          for k, v in (parsed.get("tokens") or {}).items()
+                          if str(k).isdigit() and str(v).isdigit()}
             added, updated, saved = await asyncio.to_thread(
                 merge_user_keys, parsed["keys"], target, parent_gids, None,
-                pins_map, dlc_ids, sources_map)
+                pins_map, dlc_ids, sources_map, tokens=tokens_map)
             if not saved:
                 return {"ok": False, "message": "用户 key 库保存失败"}
+            # 0.1.59：导入 lua 时若 SLS config.yaml 存在，立即写 AppTokens
+            # （已装好的 public_only 游戏不用重装，重启 Steam 即可生效）
+            app_tokens_written = []
+            if tokens_map:
+                try:
+                    from sff_dd import sls_config as _sls_config
+                    sls_dir = detect_sls_dir()
+                    if sls_dir and os.path.isfile(
+                            os.path.join(sls_dir, "config.yaml")):
+                        _tok_changed, _tok_written = _sls_config.add_app_tokens(
+                            sls_dir, tokens_map)
+                        app_tokens_written = list(_tok_written)
+                        if _tok_written:
+                            decky.logger.info(
+                                "lua 导入：AppTokens 已写入 %s",
+                                ", ".join(_tok_written))
+                except Exception as _exc:
+                    decky.logger.warning("lua 导入写 AppTokens 失败：%s", _exc)
             decky.logger.info(
                 "lua 导入：appid=%s 新增 key=%d 更新=%d gid=%d（父 %d / DLC %d 个）"
-                " 本地 manifest 命中 %d / 将固定 %d",
+                " token=%d 本地 manifest 命中 %d / 将固定 %d",
                 target, added, updated, len(parsed["gids"]),
-                len(parent_gids), len(dlc_ids),
+                len(parent_gids), len(dlc_ids), len(tokens_map),
                 len(local_manifests.get("matched") or []),
                 len(local_manifests.get("wouldPin") or []))
             return _json_safe({
@@ -3480,6 +3529,7 @@ class Plugin:
                 "updatedKeys": updated,
                 "gidsCount": len(parsed["gids"]),
                 "tokensCount": len(parsed["tokens"]),
+                "appTokensWritten": app_tokens_written,
                 "dlcs": dlc_ids,
                 "localManifests": local_manifests,
                 "warnings": (parsed.get("warnings") or [])

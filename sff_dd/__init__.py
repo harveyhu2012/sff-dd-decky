@@ -17,7 +17,8 @@ cdn.py          CDN HOSTS 并集 + chunk/manifest 抓取
 depotkeys.py    depot key 池（SQLite，常数级内存）
 chunk_dl.py     chunk 下载 + AES 解密 + VZ 解压 + 组装（支持进度回调）
 libraries.py    ``libraryfolders.vdf`` 解析与 ``apps`` 登记
-sls_config.py   ``config.yaml`` 的 ``ManifestIds`` 读写（版本锁）
+sls_config.py   ``config.yaml`` 的 ``ManifestIds`` / ``AppTokens`` 读写
+stats_schema.py ``appcache/stats/UserGameStatsSchema_<appid>.bin`` 最小 schema 兜底
 ticket_auth.py  FlSteamLua TXT / CW 3.0 D 加密授权文件解析与导出
 ticket_store.py SLS 票据缓存读写 / 备份回滚 / 自动快照恢复 / 使用记录
 installer.py    落盘编排（plan / apply 两段）

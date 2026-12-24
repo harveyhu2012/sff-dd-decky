@@ -6,6 +6,7 @@ stub decky 模块，不需要 Decky 环境；lua 解析直接用本仓库的 sff
 
 import asyncio
 import io
+import json
 import os
 import struct
 import sys
@@ -193,7 +194,8 @@ class UserKeysTest(unittest.TestCase):
 
     def test_missing_file_returns_empty(self):
         self.assertEqual(main.load_userkeys(self.path),
-                         {"keys": {}, "pins": {}, "dlcs": {}, "sources": {}})
+                         {"keys": {}, "pins": {}, "dlcs": {}, "sources": {},
+                          "tokens": {}})
 
     def test_merge_added_updated_and_pins(self):
         added, updated, saved = main.merge_user_keys(
@@ -227,6 +229,28 @@ class UserKeysTest(unittest.TestCase):
     def test_lua_overrides_for_none_when_empty(self):
         with mock.patch.object(main, "_userkeys_path", return_value=self.path):
             self.assertIsNone(main.lua_overrides_for("1234560"))
+
+    def test_merge_tokens_and_overrides_by_appid(self):
+        main.merge_user_keys({"1234561": KEY_A}, "1234560",
+                             {"1234561": "555"}, self.path,
+                             tokens={"1234560": "16612582771884404058",
+                                     "9999999": "42"})
+        data = main.load_userkeys(self.path)
+        self.assertEqual(data["tokens"], {
+            "1234560": "16612582771884404058", "9999999": "42"})
+        with mock.patch.object(main, "_userkeys_path", return_value=self.path):
+            ov = main.lua_overrides_for("1234560")
+            self.assertEqual(ov["tokens"],
+                             {"1234560": "16612582771884404058"})
+            other = main.lua_overrides_for("1239999")
+            self.assertNotIn("tokens", other)
+
+    def test_tokens_survive_missing_tokens_field(self):
+        """旧版 userkeys.json 没有 tokens 字段：读取时补空 dict，不报错。"""
+        Path(self.path).write_text(json.dumps({
+            "keys": {}, "pins": {}, "dlcs": {}, "sources": {}}),
+            encoding="utf-8")
+        self.assertEqual(main.load_userkeys(self.path)["tokens"], {})
 
     def test_read_lua_source_text_and_path(self):
         text, name = main.read_lua_source("addappid(1)", "")
@@ -388,6 +412,30 @@ class LuaRpcTest(unittest.TestCase):
             text="addappid(42)\n", app_id="42"))
         self.assertFalse(no_key["ok"])
 
+    def test_import_lua_persists_token_and_writes_app_tokens(self):
+        """addtoken 要存进 userkeys，并在导入时直接写入 SLS config.yaml。"""
+        lua = (LUA_TEXT + 'addtoken(1234560, "16612582771884404058")\n')
+        sls_dir = Path(self._td.name) / "SLSsteam"
+        sls_dir.mkdir()
+        cfg = sls_dir / "config.yaml"
+        cfg.write_text(
+            "Plugins: yes\n\nAppTokens:\n\nCDKeys:\n", encoding="utf-8")
+        with mock.patch.object(main, "detect_sls_dir",
+                               return_value=str(sls_dir)):
+            result = asyncio.run(self.plugin.import_lua(text=lua))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tokensCount"], 1)
+        self.assertEqual(result["appTokensWritten"], ["1234560"])
+        self.assertEqual(main.load_userkeys()["tokens"],
+                         {"1234560": "16612582771884404058"})
+        self.assertIn("1234560: 16612582771884404058",
+                      cfg.read_text(encoding="utf-8"))
+        # 再次导入幂等：不再写文件
+        with mock.patch.object(main, "detect_sls_dir",
+                               return_value=str(sls_dir)):
+            again = asyncio.run(self.plugin.import_lua(text=lua))
+        self.assertEqual(again["appTokensWritten"], [])
+
     def test_run_install_job_passes_lua_overrides(self):
         main.merge_user_keys({"1234561": KEY_A}, "1234560",
                              {"1234561": "555"}, None)
@@ -482,7 +530,7 @@ class AutoLuaFillTest(unittest.TestCase):
     def test_auto_fill_from_source(self):
         got = {
             "source": "maniluahub", "appid": self.APPID, "text": "...",
-            "tokens": {},
+            "tokens": {self.APPID: "16612582771884404058"},
             "keys": {self.DEPOT: KEY_A},
             "gids": {self.DEPOT: self.GID},
         }
@@ -491,9 +539,29 @@ class AutoLuaFillTest(unittest.TestCase):
                          {self.DEPOT: self.GID})
         self.assertEqual(calls["kwargs"]["lua_overrides"]["keys"][self.DEPOT],
                          KEY_A)
+        self.assertEqual(calls["kwargs"]["lua_overrides"]["tokens"],
+                         {self.APPID: "16612582771884404058"})
         data = main.load_userkeys()
         self.assertEqual(data["pins"][self.APPID], {self.DEPOT: self.GID})
+        self.assertEqual(data["tokens"],
+                         {self.APPID: "16612582771884404058"})
         self.assertTrue(any("自动获取 lua" in ln for ln in job.logs))
+        self.assertTrue(any("AppTokens" in ln for ln in job.logs))
+
+    def test_auto_fill_backfills_token_when_gid_exists(self):
+        """旧版只存了 gid、没存 token：重装 public_only 游戏时要补取 lua。"""
+        main.merge_user_keys({self.DEPOT: KEY_A}, self.APPID,
+                             {self.DEPOT: self.GID}, None)
+        got = {
+            "source": "maniluahub", "appid": self.APPID, "text": "...",
+            "keys": {self.DEPOT: KEY_A}, "gids": {self.DEPOT: self.GID},
+            "tokens": {self.APPID: "16612582771884404058"},
+        }
+        calls, job = self._run(got)
+        self.assertEqual(calls["kwargs"]["lua_overrides"]["tokens"],
+                         {self.APPID: "16612582771884404058"})
+        self.assertEqual(main.load_userkeys()["tokens"][self.APPID],
+                         "16612582771884404058")
 
     def test_auto_fill_none_still_installs_and_logs(self):
         calls, job = self._run(None)

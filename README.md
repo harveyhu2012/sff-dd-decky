@@ -9,14 +9,15 @@ DroidDeck 上的 **Decky 插件形态** 游戏获取与库管理工具。
 
 **一句话说明**：在 Steam 大屏里装一个插件，搜游戏 → 点封面 → 插件自己把游戏文件下好并写进 Steam 库 → 重启 Steam 就能看到。安装、暂停续传、固定版本、DLC、脱壳、云存档、D 加密凭证都在插件里管理。
 
-## 能做什么（当前版本 0.1.58）
+## 能做什么（当前版本 0.1.60）
 
 - **获取游戏**：游戏名 / AppID 搜索（中文可搜，走 sff_dd 的 storesearch，限速敏感）→ 一键安装
   （AppInfo → manifest → chunk 下载 → AES 解密 → 组装 → ACF/SLS/库登记五步落盘）。
 - **从 Lua 导入**（补 key / 固定版本）：
   - 自动扫描 `/sdcard/Download`（深度 2）里的 `.lua` 与「含 lua 的 zip」；
-  - 解析 SteamTools 语法的 lua（`addappid` / `setManifestid` / `addtoken`），把 depot key 存进
-    `userkeys.json`（插件 runtime 目录），`setManifestid` 作为 `pins` 固定版本；
+  - 解析 SteamTools 语法的 lua（`addappid` / `setManifestid` / `addtoken`），把 depot key / 固定版本 /
+    access token 存进 `userkeys.json`（插件 runtime 目录）；`addtoken` 会写入 SLS `AppTokens`，
+    `public_only` 游戏安装时还会补最小 `UserGameStatsSchema_<appid>.bin`（缺文件才补）；
   - **lua 配套 manifest 三形态**都可用（只在本次安装临时使用，不保留副本）：
     ① lua 与 manifest 散放同目录；② lua + manifest 打进同一个 zip；③ lua 单文件 + 同目录
     只装 manifest 的 zip；

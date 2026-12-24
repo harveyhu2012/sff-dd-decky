@@ -300,6 +300,16 @@ def clean_one(appid, steam_root=None, sls_dir=None, work_dir=None,
                 report.sls_changes.append(
                     "已移除 ManifestIds：{}".format(", ".join(hits)))
 
+    # 8b：AppTokens（lua addtoken 写入的 access token）
+    if sls_dir and Path(sls_dir).is_dir():
+        tokens = sls_config.list_app_tokens(sls_dir)
+        if appid in tokens:
+            if dry_run:
+                report.sls_changes.append("将移除 AppTokens：{}".format(appid))
+            elif sls_config.remove_app_tokens(
+                    sls_dir, [appid], make_backup=make_backup):
+                report.sls_changes.append("已移除 AppTokens：{}".format(appid))
+
     # 9：libraryfolders.vdf（否则留「幽灵条目」；steamapps/ 与 config/ 两处都查）
     all_libs = libraries.list_libraries(root)
     hits = libraries.find_app_libraries_in_files(root, appid)

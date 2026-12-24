@@ -14,7 +14,8 @@
   4. 预检目标目录（已存在且非空 -> 必须 ``force=True``）
   5. 复制文件到 ``<lib>/steamapps/common/<installdir>/``
   6. 生成 ACF（``InstalledDepots`` 带 gid、``SharedDepots``、``buildid="0"``）
-  7. 写 ``config.yaml`` 的 ``ManifestIds``（版本锁）
+  7. 写 ``config.yaml`` 的 ``ManifestIds``（版本锁）与 ``AppTokens``（lua token）
+     并为 ``public_only`` 游戏补最小 stats schema
   8. 写 ``libraryfolders.vdf`` 的 ``apps``
   9. depotcache **只写已存在的目录**，不创建
  10. 统计字节并与 ``cb_disk_original`` 比对
@@ -33,7 +34,7 @@ import subprocess
 from pathlib import Path
 
 from . import (acf_gen, chunk_dl as _chunk_dl, libraries,
-               manifest as _manifest_mod, sls_config, vdf_keys)
+               manifest as _manifest_mod, sls_config, stats_schema, vdf_keys)
 
 __all__ = [
     "InstallerError",
@@ -57,7 +58,8 @@ class InstallPlan:
     def __init__(self, appid, name, installdir, library, depots, shared,
                  size_on_disk, source_dir, target_dir, manifests_dir,
                  steam_root, sls_dir, force=False, warnings=None,
-                 buildid="0", keys=None, allowed_files=None):
+                 buildid="0", keys=None, allowed_files=None,
+                 tokens=None, needs_stats_schema=False):
         self.appid = appid
         self.name = name
         self.installdir = installdir
@@ -74,6 +76,11 @@ class InstallPlan:
         self.warnings = list(warnings or [])
         self.buildid = str(buildid or "0")
         self.keys = dict(keys or {})
+        # lua 的 addtoken：{appid: token}，安装时写入 SLS config.yaml 的 AppTokens
+        self.tokens = {str(k): str(v) for k, v in (tokens or {}).items()
+                       if str(k).isdigit() and str(v).isdigit()}
+        # public_only 游戏：补最小 UserGameStatsSchema_<appid>.bin（仅不存在时）
+        self.needs_stats_schema = bool(needs_stats_schema)
         # 本 plan manifest 文件清单（相对路径集合）；None = 无法获得，不过滤
         self.allowed_files = set(allowed_files) if allowed_files else None
 
@@ -113,6 +120,8 @@ class InstallReport:
         self.depotcache_dirs = []
         self.copied_files = 0
         self.final_bytes = 0
+        self.app_tokens_written = []
+        self.stats_schema_path = None
 
     def describe(self):
         lines = list(self.steps)
@@ -232,6 +241,10 @@ def plan_install(depots_json, source_dir, steam_root=None, sls_dir=None,
 
     depots_meta = meta.get("depots") or {}
     shared = dict(meta.get("shared") or {})
+    tokens = meta.get("tokens") or {}
+    if not isinstance(tokens, dict):
+        tokens = {}
+    needs_stats_schema = bool(meta.get("needs_stats_schema"))
     warnings = []
 
     if manifests_dir is None:
@@ -332,7 +345,8 @@ def plan_install(depots_json, source_dir, steam_root=None, sls_dir=None,
         manifests_dir=mf_dir, steam_root=steam_root, sls_dir=sls_dir,
         force=force, warnings=warnings, buildid=buildid, keys=depot_keys,
         allowed_files=(allowed_files
-                       if (allowed_ok and allowed_files) else None))
+                       if (allowed_ok and allowed_files) else None),
+        tokens=tokens, needs_stats_schema=needs_stats_schema)
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +472,23 @@ def _apply(plan, report, progress=None):
         emit("    ManifestIds 已写入：{}".format(", ".join(written_ids)))
     else:
         emit("    ManifestIds 已是最新")
+    if plan.tokens:
+        changed_tok, written_tok = sls_config.add_app_tokens(
+            plan.sls_dir, plan.tokens)
+        report.app_tokens_written = list(written_tok)
+        if changed_tok:
+            emit("    AppTokens 已写入：{}".format(", ".join(written_tok)))
+        else:
+            emit("    AppTokens 已是最新")
+    if plan.needs_stats_schema:
+        schema_info = stats_schema.ensure_minimal_schema(
+            plan.steam_root, plan.appid, plan.name)
+        report.stats_schema_path = schema_info["path"]
+        if schema_info["created"]:
+            emit("    Stats schema 已补：{}".format(schema_info["path"]))
+        else:
+            emit("    Stats schema 已存在，跳过：{}".format(
+                schema_info["path"]))
 
     # 4) 库登记
     emit("[4/6] libraryfolders.vdf 的 apps 登记")
