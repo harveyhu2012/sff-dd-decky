@@ -31,7 +31,6 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <string>
 #include <cstdint>
 #include <pthread.h>
-#include <sys/syscall.h>
 
 static VtableHook::VtableInfo g_vtableInfo{};
 static VtableHook::CloudEnabledHookInfo g_cloudEnabledInfo{};
@@ -47,76 +46,14 @@ static std::atomic<bool> g_targetProcess{false};
 static int g_debugFd = -1;
 static char g_crashContext[192] = "none";
 
-// DroidDeck 0.9 prepends its native preload/hook before user LD_PRELOAD entries,
-// so this constructor can run before libddnatv-hook is initialized. Early
-// detection/logging must not rely on hooked fopen/open/read paths.
-static void RawWriteAll(int fd, const char* data, size_t len)
-{
-    while (len > 0) {
-        long n = syscall(SYS_write, fd, data, len);
-        if (n <= 0) break;
-        data += (size_t)n;
-        len -= (size_t)n;
-    }
-}
-
-static size_t RawReadFile(const char* path, char* buf, size_t cap)
-{
-    if (!buf || cap == 0) return 0;
-    buf[0] = '\0';
-    long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return 0;
-    size_t total = 0;
-    while (total + 1 < cap) {
-        long n = syscall(SYS_read, fd, buf + total, cap - 1 - total);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    syscall(SYS_close, fd);
-    buf[total] = '\0';
-    return total;
-}
-
-static bool RawFileContains(const char* path, const char* needle)
-{
-    const size_t nlen = strlen(needle);
-    if (nlen == 0) return true;
-    long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return false;
-    char buf[8192 + 64];
-    size_t keep = 0;
-    bool found = false;
-    for (;;) {
-        long n = syscall(SYS_read, fd, buf + keep, sizeof(buf) - 1 - keep);
-        if (n <= 0) break;
-        size_t len = keep + (size_t)n;
-        buf[len] = '\0';
-        if (strstr(buf, needle) != nullptr) {
-            found = true;
-            break;
-        }
-        if (len >= nlen) {
-            size_t copy = nlen - 1;
-            if (copy > 0) memmove(buf, buf + len - copy, copy);
-            keep = copy;
-        } else {
-            keep = len;
-        }
-    }
-    syscall(SYS_close, fd);
-    return found;
-}
-
 static void DebugLog(const char* msg)
 {
     if (g_debugFd < 0) {
         std::string path = XdgConfigHome() + "/CloudRedirect/cr_debug.log";
-        long fd = syscall(SYS_openat, AT_FDCWD, path.c_str(),
-                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-        if (fd >= 0) g_debugFd = (int)fd;
+        g_debugFd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     }
     if (g_debugFd >= 0)
-        RawWriteAll(g_debugFd, msg, strlen(msg));
+        write(g_debugFd, msg, strlen(msg));
 }
 
 extern "C" void CR_SetCrashContext(const char* hook, const char* method, uint32_t appId)
@@ -189,10 +126,15 @@ static void Notify(const char* msg, bool critical = false)
 static std::string GetProcessName()
 {
     char buf[256] = {};
-    RawReadFile("/proc/self/comm", buf, sizeof(buf));
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
-    return std::string(buf);
+    FILE* f = fopen("/proc/self/comm", "r");
+    if (f) {
+        if (fgets(buf, sizeof(buf), f)) {
+            size_t len = strlen(buf);
+            if (len > 0 && buf[len-1] == '\n') buf[len-1] = '\0';
+        }
+        fclose(f);
+    }
+    return buf;
 }
 
 // DroidDeck launches the real main Steam client with -gamepadui/-steamdeck.
@@ -201,12 +143,40 @@ static std::string GetProcessName()
 // side effects in game/runtime children).
 static bool IsDroidDeckMainSteam()
 {
-    char buf[4096] = {};
-    size_t n = RawReadFile("/proc/self/cmdline", buf, sizeof(buf));
+    FILE* f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
     for (size_t i = 0; i < n; ++i) {
         if (buf[i] == '\0') buf[i] = ' ';
     }
     return strstr(buf, "-gamepadui") != nullptr || strstr(buf, "-steamdeck") != nullptr;
+}
+
+// DroidDeck 0.9's native loader runs app-data executables through
+// libddexec.so: while our constructor runs, /proc/self/comm is still
+// "libddexec.so" and /proc/self/cmdline contains only that loader. The real
+// executable is exposed by /proc/self/exe and DDNATV_REAL_EXE, so identify the
+// main Steam client by its executable path as well.
+static bool SelfExeIsSteam()
+{
+    char exe[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        const char* base = strrchr(exe, '/');
+        base = base ? base + 1 : exe;
+        if (strcmp(base, "steam") == 0) return true;
+    }
+    const char* real = getenv("DDNATV_REAL_EXE");
+    if (real && real[0]) {
+        const char* base = strrchr(real, '/');
+        base = base ? base + 1 : real;
+        if (strcmp(base, "steam") == 0) return true;
+    }
+    return false;
 }
 
 static void CleanLdPreload()
@@ -593,7 +563,18 @@ static void InstallCrashDumpHandler()
 
 static bool SteamclientMapped()
 {
-    return RawFileContains("/proc/self/maps", "steamclient.so");
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "steamclient.so")) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 static void* DeferredInitThread(void*)
@@ -644,20 +625,22 @@ static void* DeferredInitThread(void*)
 __attribute__((constructor))
 static void OnLoad()
 {
+    bool target = false;
     std::string proc = GetProcessName();
     if (proc == "steam") {
-        if (!IsDroidDeckMainSteam() && !SteamclientMapped())
-            return;
-    } else if (!SteamclientMapped()) {
-        return;
+        target = IsDroidDeckMainSteam() || SteamclientMapped();
+    } else {
+        target = SteamclientMapped();
     }
+    if (!target && SelfExeIsSteam())
+        target = true;
+    if (!target)
+        return;
     g_targetProcess.store(true, std::memory_order_release);
 
     // Clean ourselves from LD_PRELOAD so child processes don't inherit us
     CleanLdPreload();
 
-    // Only raw diagnostics here: Log::Init and normal file I/O may go through
-    // libddnatv-hook's hooks, which may not be initialized yet under DroidDeck 0.9.
     DebugLog("[CR] OnLoad: target process (steam), spawning deferred init thread\n");
 
     bool expected = false;
@@ -703,6 +686,6 @@ static void OnUnload()
         Log::Info("cloud_redirect.so unloaded");
     }
     if (g_debugFd >= 0)
-        syscall(SYS_close, g_debugFd);
+        close(g_debugFd);
 }
 
